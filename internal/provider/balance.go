@@ -22,6 +22,10 @@ const BalanceProviderDeepSeek BalanceProviderKind = "deepseek"
 // 会话 Cookie 重放 GET /api/v1/balance（平台域名，与转发用的 token-plan 主机不同）。
 const BalanceProviderMiMo BalanceProviderKind = "mimo"
 
+// BalanceProviderOpenCodeGo OpenCode Go 订阅额度：没有账户余额，只有 three-window
+// 用量百分比；由 QuotaClient 查询并换算，见 opencode_go.go。
+const BalanceProviderOpenCodeGo BalanceProviderKind = "opencode_go"
+
 // mimoBalanceEndpoint MiMo 网页控制台余额接口（固定平台域名，不从渠道 BaseURL 推导）。
 const mimoBalanceEndpoint = "https://platform.xiaomimimo.com/api/v1/balance"
 
@@ -43,6 +47,9 @@ func InferBalanceProvider(baseURL string) BalanceProviderKind {
 	}
 	if strings.Contains(host, "xiaomimimo") {
 		return BalanceProviderMiMo
+	}
+	if IsOpenCodeGo(root) {
+		return BalanceProviderOpenCodeGo
 	}
 	return ""
 }

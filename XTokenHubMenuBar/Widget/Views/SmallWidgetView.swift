@@ -1,20 +1,17 @@
 import SwiftUI
 import WidgetKit
 
-/// Small (170×170，约 138pt 可用高) — 今日速览。
+/// Small (170×170，约 138×138 可用) — 今日速览。
 ///
-/// 垂直预算（离屏实测，见 Tests/Widget/WidgetLayoutTests）：
-/// 固定内容 115pt（标题 13 + 主数字 38 + 迷你趋势 22 + 双指标 26，含行距）；
-/// 配置了峰谷时段价的模型再多一行 13pt（合计 128pt）。
-/// 四处间隙是弹性的，下限取 2pt 而非 6pt —— 只在内容撑高时让位，
-/// 有富余时照常均分吸收余量，这样带峰谷行也不会被挤出边界（无峰谷时 131pt / 有峰谷时 136pt）。
-/// 底部右栏在「缓存命中」与「勾选渠道余额」之间二选一，两者同构，不改变这份预算。
+/// 一块主数字 + 一条 24 小时柱列 + 两格读数。垂直预算：
+/// 标题 13 + 大数字 44 + 柱列 26 + 峰谷 13 + 读数 26，加弹性间隙约 116～129pt。
+/// 底部右格在「缓存命中」与「勾选渠道余额」之间二选一，两者同构，不改变预算。
 struct SmallWidgetView: View {
     let entry: XTokenHubEntry
 
     var body: some View {
         if let summary = entry.summary {
-            VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
                 SourceHeader(
                     sourceName: entry.sourceName,
                     isConnected: entry.isConnected,
@@ -23,49 +20,63 @@ struct SmallWidgetView: View {
 
                 Spacer(minLength: 2)
 
-                // 主视觉：今日 Token
-                VStack(alignment: .leading, spacing: 1) {
-                    CompactNumber(
-                        value: summary.totalTokens,
-                        font: WD.heroFont(28),
-                        unitStyle: .system(size: 12, weight: .medium)
-                    )
-                    Text("今日 Token")
-                        .font(WD.captionFont)
-                        .foregroundStyle(.tertiary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                Text("今日 Token")
+                    .font(WD.captionFont)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+
+                CompactNumber(
+                    value: summary.totalTokens,
+                    font: WD.mono(27, weight: .bold),
+                    unitStyle: WD.mono(12, weight: .medium)
+                )
+                .foregroundStyle(WD.flow)
+                .lineLimit(1)
 
                 Spacer(minLength: 2)
 
-                MiniTrendChart(values: entry.trendValues)
-                    .frame(height: 22)
+                if entry.trend.count > 1 {
+                    VStack(spacing: 2) {
+                        TrendColumns(values: entry.trendValues, gap: 1.5)
+                        WidgetHairline()
+                    }
+                    .frame(height: 26)
+                } else {
+                    Text("趋势数据同步中")
+                        .font(WD.captionFont)
+                        .foregroundStyle(.tertiary)
+                        .frame(height: 26, alignment: .leading)
+                }
 
                 Spacer(minLength: 2)
 
                 // 峰谷状态：有配置时段价的模型才出现（固定 13pt，见文件头垂直预算）
                 if let lead = entry.peakLead(at: entry.date) {
                     PeakStatusRow(lead: lead, date: entry.date)
+                    Spacer(minLength: 2)
                 }
 
-                Spacer(minLength: 2)
-
-                HStack(spacing: 0) {
-                    MetricStack(
-                        icon: "arrow.up.arrow.down",
-                        value: "\(summary.totalRequests)",
-                        label: "请求"
+                HStack(spacing: 6) {
+                    ReadingItem(
+                        label: "请求",
+                        value: "\(summary.totalRequests)"
                     )
-                    // 余额与「缓存命中」共用同一块空间：Small 的高度预算是固定的，
-                    // 设置里勾选了有余额的渠道时展示余额（标签为渠道名，取勾选的第一个），
-                    // 一个都没勾或都查不到余额时回到缓存命中
+
+                    WidgetVRule(height: 22)
+
+                    // 余额与「缓存命中」共用同一块空间：勾选了有余额的渠道时展示余额
+                    // （标签为渠道名），一个都没勾或都查不到时回到缓存命中。
                     if let balance = entry.featuredBalance {
-                        BalanceStack(balance: balance)
+                        ReadingItem(
+                            label: balance.channelName,
+                            value: WD.balanceText(balance),
+                            tint: .primary
+                        )
                     } else {
-                        MetricStack(
-                            icon: "percent",
-                            value: TokenFormatter.percent(summary.cacheHitRate, digits: 0),
-                            label: "缓存命中"
+                        ReadingItem(
+                            label: "缓存命中",
+                            value: TokenFormatter.percent(summary.cacheHitRate),
+                            tint: WD.cache
                         )
                     }
                 }

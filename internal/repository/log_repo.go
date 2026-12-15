@@ -330,7 +330,7 @@ func (r *logRepo) ModelUsage(ctx context.Context, now time.Time) ([]ModelUsageSt
 	if err != nil {
 		return nil, err
 	}
-		out := make([]ModelUsageStat, 0, len(rows))
+	out := make([]ModelUsageStat, 0, len(rows))
 	for _, row := range rows {
 		out = append(out, ModelUsageStat{
 			Model: row.Model,
@@ -387,6 +387,50 @@ func (r *logRepo) ModelRecent(ctx context.Context, now time.Time) ([]ModelRecent
 			W1h:   ModelWindow{Requests: row.R1h, TotalTokens: row.T1h, CachedToken: row.C1h},
 			W24h:  ModelWindow{Requests: row.R24h, TotalTokens: row.T24h, CachedToken: row.C24h},
 			Today: ModelWindow{Requests: row.RToday, TotalTokens: row.TToday, CachedToken: row.CToday},
+		})
+	}
+	return out, nil
+}
+
+// ChannelModelProfiles 单渠道时间窗内按模型 + 计费口径聚合调用画像。
+// 只统计成功请求：失败请求即使带 usage 也属于异常样本，不计入「还能调用多少次」。
+func (r *logRepo) ChannelModelProfiles(ctx context.Context, channelID int64, since time.Time) ([]ChannelModelProfile, error) {
+	var rows []struct {
+		Model            string `gorm:"column:model"`
+		Style            string `gorm:"column:usage_style"`
+		Requests         int64  `gorm:"column:requests"`
+		PromptTokens     int64  `gorm:"column:prompt_tokens"`
+		CompletionTokens int64  `gorm:"column:completion_tokens"`
+		CachedTokens     int64  `gorm:"column:cached_tokens"`
+		CacheWriteTokens int64  `gorm:"column:cache_write_tokens"`
+	}
+	err := r.db.WithContext(ctx).Model(&model.RequestLog{}).
+		Where("channel_id = ? AND created_at >= ? AND (error IS NULL OR error = '')", channelID, since).
+		Select("model AS model, usage_style AS usage_style, COUNT(*) AS requests, " +
+			"COALESCE(SUM(prompt_tokens),0) AS prompt_tokens, " +
+			"COALESCE(SUM(completion_tokens),0) AS completion_tokens, " +
+			"COALESCE(SUM(cached_tokens),0) AS cached_tokens, " +
+			"COALESCE(SUM(cache_write_tokens),0) AS cache_write_tokens").
+		Group("model, usage_style").
+		Order("requests DESC").
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ChannelModelProfile, 0, len(rows))
+	for _, row := range rows {
+		style := model.UsageStyle(row.Style)
+		if style != model.UsageStyleAnthropic {
+			style = model.UsageStyleOpenAI
+		}
+		out = append(out, ChannelModelProfile{
+			Model:            row.Model,
+			Style:            style,
+			Requests:         row.Requests,
+			PromptTokens:     row.PromptTokens,
+			CompletionTokens: row.CompletionTokens,
+			CachedTokens:     row.CachedTokens,
+			CacheWriteTokens: row.CacheWriteTokens,
 		})
 	}
 	return out, nil
@@ -760,7 +804,8 @@ func rowTotalTokens(r *model.RequestLog) int64 {
 }
 
 // appendUnique 去重追加（保持首次出现顺序）。
-func appendUnique(list []string, v string) []string {	if v == "" {
+func appendUnique(list []string, v string) []string {
+	if v == "" {
 		return list
 	}
 	for _, x := range list {

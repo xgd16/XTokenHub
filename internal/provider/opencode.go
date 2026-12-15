@@ -2,6 +2,7 @@ package provider
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -66,6 +67,30 @@ func applyOpenCodeHeaders(baseURL string, h http.Header) {
 	if ua := h.Get("User-Agent"); !strings.Contains(strings.ToLower(ua), "opencode") {
 		h.Set("User-Agent", openCodeUserAgent)
 	}
+}
+
+// OpenCodeSessionID 把调用方会话标识映射成稳定的 opencode CLI 风格 session
+// （ses_ + 12 位 hex + 14 位字母数字）。同一会话的所有请求得到同一个 ID，
+// 上游因此能把它们路由到同一后端并复用 prompt cache；空会话回退为随机 ID。
+func OpenCodeSessionID(sessionID string) string {
+	seed := strings.TrimSpace(sessionID)
+	if seed == "" {
+		return newOpenCodeID("ses_")
+	}
+	sum := sha256.Sum256([]byte("opencode-session:" + seed))
+	const (
+		hexDigits  = "0123456789abcdef"
+		alnumChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	)
+	out := make([]byte, 0, 4+12+14)
+	out = append(out, "ses_"...)
+	for i := 0; i < 12; i++ {
+		out = append(out, hexDigits[int(sum[i])%len(hexDigits)])
+	}
+	for i := 0; i < 14; i++ {
+		out = append(out, alnumChars[int(sum[12+i])%len(alnumChars)])
+	}
+	return string(out)
 }
 
 // newOpenCodeID 生成 opencode CLI 风格的标识符：前缀 + 12 位小写 hex + 14 位大小写

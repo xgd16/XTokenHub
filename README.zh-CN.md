@@ -158,8 +158,9 @@ GET    /api/v1/ws                     WebSocket 实时推送
 GET    /api/v1/channels               渠道列表（分页）
 POST   /api/v1/channels               创建渠道
 POST   /api/v1/channels/lookup-models 拉取上游模型列表 {provider, base_url, api_key}
-GET    /api/v1/channels/balances      渠道余额批量查询（按 BaseURL host 识别厂家，
-                                      当前支持 DeepSeek，5 分钟 TTL 缓存 + WS 推送）
+GET    /api/v1/channels/balances      渠道余额/额度批量查询（按 BaseURL 识别厂家，
+                                      支持 DeepSeek / MiMo / OpenCode Go，5 分钟 TTL + WS 推送）
+GET    /api/v1/channels/quota/catalog OpenCode Go 模型目录（价格 / 上下文 / 各档月额度）
 GET    /api/v1/channels/:id
 PUT    /api/v1/channels/:id
 DELETE /api/v1/channels/:id
@@ -232,10 +233,17 @@ curl http://localhost:8080/v1/messages \
 ## 渠道余额查询
 
 - 「渠道管理」页余额列：按渠道 BaseURL 的 host 自动识别上游厂家，命中已知厂家即用渠道自身 API Key 查询其账户余额（`GET /api/v1/channels/balances` 批量返回）；
-- 当前支持 **DeepSeek**（官方 `GET /user/balance`，展示总额/赠金/充值拆分，币种 CNY/USD）；其他渠道显示「—」；
-- 识别规则只看 host（如 `api.deepseek.com`），路径不参与——避免把路径含厂家名的中转站误判；BaseURL 带 `/v1` 或 `/anthropic` 挂载段均自动剥到主域名根路径查询；
+- 支持 **DeepSeek**（官方 `GET /user/balance`，展示总额/赠金/充值拆分，币种 CNY/USD）、**小米 MiMo**（网页 Cookie）与 **OpenCode Go 额度**；
+- **OpenCode Go**（`opencode.ai/inference/go`，兼容旧前缀 `opencode.ai/zen/go`）：
+  - 读取 `GET /inference/go/v1/usage` 的三个窗口（5 小时 / 周 / 月）已用百分比与重置时间；
+  - 结合 `/inference/go/v1/models` 目录里的输入/输出/缓存价格、上下文与各档月额度，把「剩余百分比」换算成美元；
+  - 用本网关近 7 天的 token 画像（按渠道 + 模型）估算还能调用多少次、多少 token、约可用几天，并把目录里的峰时倍率计入单次成本；
+  - 档位按渠道配置（`quota_plan`：`go` / `go-plus` / `go-teams`，默认 `go`）；编辑抽屉里可「从 Go 目录」拉取模型并勾选；
+  - 渠道卡片显示三窗口剩余百分比与预计可调用次数，额度抽屉展示每模型明细（剩余美元 / 次数 / 当前窗口次数 / 样本数）；
+  - Key 过期（401 `api_key_expired`）会显示可操作提示，而不是笼统的查询失败；
+- 识别规则只看 host（如 `api.deepseek.com`），OpenCode Go 额外要求 `/inference/go` 或 `/zen/go` 路径；BaseURL 带 `/v1` 或 `/anthropic` 挂载段均自动剥到主域名根路径查询；
 - 结果带 5 分钟 TTL 缓存（失败短缓存 1 分钟），拉取成功经 WS `channel.balance_updated` 实时刷新；渠道更新/删除即失效缓存；
-- 智谱 Coding 套餐（窗口百分比）、小米 MiMo（仅 Cookie 鉴权）与 OpenCode Go/Zen（无公开接口）暂不支持，见「已知边界」。
+- 智谱 Coding 套餐（窗口百分比）与 OpenCode Zen 按量付费余额暂不支持，见「已知边界」。
 
 ## 记忆库（Agent 共享记忆）
 
@@ -405,7 +413,7 @@ cd frontend && pnpm test:run   # Vitest（WS 重连/退避、格式化、数据�
 ## 已知边界
 
 - 转换路径仅支持文本对话（工具调用、多模态、cache_control 等复杂载荷请使用原生透传渠道）；
-- 余额查询当前仅支持 DeepSeek（官方接口）；智谱 Coding 套餐用量为未文档化接口（返回窗口百分比）、小米 MiMo 余额仅支持网页 Cookie 鉴权且会话约一天失效、OpenCode Go/Zen 无公开余额 API，均未接入；
+- 余额查询支持 DeepSeek（官方接口）、小米 MiMo（网页 Cookie，约一天失效）与 OpenCode Go 额度；智谱 Coding 套餐用量（未文档化的窗口百分比）与 OpenCode Zen 按量付费余额未接入；Go 的用量/目录接口同样未公开，已集中封装在 `internal/provider/opencode_go.go`，上游改版只需改这一处；
 - 本地 token 估算为启发式（CJK ≈ 1.5 字/token，拉丁 ≈ 4 字/token），仅作上游未报告 usage 时的兜底；
 - 网关 API Key 已支持（鉴权 + 按调用方统计，见「网关鉴权与按调用方统计」）；管理端 `/api/v1` 仍无登录认证，自托管内网使用场景请自行做好网络隔离；密钥明文存储（与渠道厂家 key 一致）；
 - 统计缓存命中率、按 key 聚合均基于 RequestLog 快照，密钥删除后历史用量仍保留在其名称下；

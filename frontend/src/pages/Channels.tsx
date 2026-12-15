@@ -24,6 +24,8 @@ import {
   PROVIDER_AUTO,
   PROTOCOLS,
   PROVIDERS,
+  isOpenCodeGoURL,
+  QUOTA_PLANS,
   type BalanceInfo,
   type Channel,
   type ChannelBalance,
@@ -31,10 +33,14 @@ import {
   type ProbeReport,
   type Protocol,
   type ProviderType,
+  type QuotaEstimate,
+  type QuotaInfo,
 } from '../api/channel'
 import { WS_EVENTS, useWsEvent, useWsReconnected } from '../api/ws'
 import { PageHero } from '../components/PageHero'
+import { QuotaDrawer } from '../components/QuotaDrawer'
 import { fullTime, hashColor, obsColorStyle, protocolShort } from '../utils/format'
+import { quotaBasisText, quotaCallsText, quotaColor, quotaTokensText, quotaWindowSummary, remainingPercent } from '../utils/quota'
 import { Reveal } from '../utils/motion'
 import { copyText } from '../utils/clipboard'
 import { useIsMobile } from '../utils/useIsMobile'
@@ -181,6 +187,49 @@ function BalanceCell({ entry }: { entry?: ChannelBalance }) {
   )
 }
 
+/** OpenCode Go 额度单元格：三窗口剩余百分比 + 详情入口。 */
+function QuotaCell({ entry, onOpen }: { entry?: ChannelBalance; onOpen: () => void }) {
+  if (!entry) {
+    return <span style={{ color: 'var(--text-faint)', fontSize: 12 }}>查询中…</span>
+  }
+  if (!entry.ok) {
+    return (
+      <Tooltip title={entry.error || '额度查询失败'}>
+        <span style={{ color: 'var(--coral)', fontSize: 12 }}>查询失败</span>
+      </Tooltip>
+    )
+  }
+  const u = entry.usage
+  if (!u) {
+    return <span style={{ color: 'var(--text-faint)', fontSize: 12 }}>—</span>
+  }
+  const minLeft = Math.min(
+    remainingPercent(u.monthly),
+    remainingPercent(u.weekly),
+    remainingPercent(u.rolling),
+  )
+  const title = (
+    <div style={{ fontSize: 12, lineHeight: 1.7 }}>
+      <div>月已用 {u.monthly.percent.toFixed(1)}% · 周已用 {u.weekly.percent.toFixed(1)}% · 5h 已用 {u.rolling.percent.toFixed(1)}%</div>
+      <div>月重置 {fullTime(u.monthly.resets_at)}</div>
+      <div>{quotaBasisText(entry)}</div>
+      {u.catalog_error && <div style={{ color: 'var(--amber, #f5a524)' }}>目录拉取失败：{u.catalog_error}</div>}
+    </div>
+  )
+  return (
+    <>
+      <Tooltip title={title}>
+        <span className="mono" style={{ color: quotaColor(minLeft), fontSize: 12, whiteSpace: 'nowrap' }}>
+          {quotaWindowSummary(entry)}
+        </span>
+      </Tooltip>
+      <Button size="small" type="text" style={{ padding: '0 6px', height: 20 }} onClick={onOpen}>
+        详情
+      </Button>
+    </>
+  )
+}
+
 /** 键值行：卡片内信息行（obs-kv 统一节奏）。 */
 function CardRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
@@ -229,6 +278,7 @@ const ChannelCard = memo(function ChannelCard(props: {
   onEdit: (ch: Channel) => void
   onToggle: (ch: Channel) => void
   onModels: (ch: Channel) => void
+  onQuota: (ch: Channel) => void
   onDelete: (ch: Channel) => Promise<void>
 }) {
   const { ch, balance, probing } = props
@@ -276,9 +326,21 @@ const ChannelCard = memo(function ChannelCard(props: {
           <span style={{ fontSize: 12, color: 'var(--text-faint)' }}>全部（未限定）</span>
         )}
       </CardRow>
-      <CardRow label="余额">
-        <BalanceCell entry={balance} />
-      </CardRow>
+      {balance?.usage ? (
+        <>
+          <CardRow label="额度">
+            <QuotaCell entry={balance} onOpen={() => props.onQuota(ch)} />
+          </CardRow>
+          <CardRow label="可调用">
+            <span className="mono" style={{ fontSize: 12 }}>{quotaCallsText(balance)}</span>
+            <span style={{ color: 'var(--text-faint)', fontSize: 12 }}>{quotaTokensText(balance)}</span>
+          </CardRow>
+        </>
+      ) : (
+        <CardRow label="余额">
+          <BalanceCell entry={balance} />
+        </CardRow>
+      )}
       <CardRow label="路由">
         <span className="mono" style={{ fontSize: 12 }}>
           P{ch.priority} · W{ch.weight}
@@ -325,10 +387,16 @@ export default function Channels() {
   const [balances, setBalances] = useState<Record<number, ChannelBalance>>({})
   // 模型面板：当前查看模型列表的渠道
   const [modelsChannel, setModelsChannel] = useState<Channel | null>(null)
+  // 额度面板：当前查看 OpenCode Go 用量的渠道
+  const [quotaChannel, setQuotaChannel] = useState<Channel | null>(null)
+  const [quotaRefreshing, setQuotaRefreshing] = useState(false)
   const [form] = Form.useForm()
+  // BaseURL 变化时决定是否展示 Go 档位选择
+  const baseURLWatch = Form.useWatch('base_url', form)
   // 从上游拉取的模型候选列表（抽屉内共享）
   const [modelOptions, setModelOptions] = useState<{ label: string; value: string }[] | undefined>()
   const [fetchingModels, setFetchingModels] = useState(false)
+  const [fetchingCatalog, setFetchingCatalog] = useState(false)
   // 厂家类型驱动 BaseURL 提示（子路径挂载点 vs 裸域名）
   const providerWatch = Form.useWatch('provider', form)
 
@@ -367,15 +435,30 @@ export default function Channels() {
   // 探测结果经 WS 实时刷新行数据
   useWsEvent(WS_EVENTS.channelProbeResult, () => void load())
 
-  // 余额更新经 WS 实时合并（后端拉取成功后推送）
+  // 余额/额度更新经 WS 实时合并（后端拉取成功后推送）
   useWsEvent(WS_EVENTS.channelBalanceUpdated, (msg) => {
-    const p = msg.payload as { channel_id: number; balance: BalanceInfo }
+    const p = msg.payload as {
+      channel_id: number
+      balance?: BalanceInfo
+      usage?: QuotaInfo
+      estimate?: QuotaEstimate
+      estimates?: QuotaEstimate[]
+    }
     setBalances((prev) => {
       const old = prev[p.channel_id]
       if (!old) return prev // 不在当前页的渠道忽略
       return {
         ...prev,
-        [p.channel_id]: { ...old, ok: true, balance: p.balance, error: undefined, fetched_at: p.balance.fetched_at },
+        [p.channel_id]: {
+          ...old,
+          ok: true,
+          balance: p.balance ?? old.balance,
+          usage: p.usage ?? old.usage,
+          estimate: p.estimate ?? old.estimate,
+          estimates: p.estimates ?? old.estimates,
+          error: undefined,
+          fetched_at: p.balance?.fetched_at ?? old.fetched_at,
+        },
       }
     })
   })
@@ -390,7 +473,7 @@ export default function Channels() {
     setEditing(null)
     form.resetFields()
     setModelOptions(undefined)
-    form.setFieldsValue({ provider: PROVIDER_AUTO, priority: 100, weight: 1, status: true })
+    form.setFieldsValue({ provider: PROVIDER_AUTO, priority: 100, weight: 1, status: true, quota_plan: 'go' })
     setDrawerOpen(true)
   }
 
@@ -409,6 +492,7 @@ export default function Channels() {
         weight: values.weight,
         status: values.status ? 1 : 0,
         remark: values.remark ?? '',
+        quota_plan: values.quota_plan ?? 'go',
       }
       if (editing) {
         await channelApi.update(editing.id, input)
@@ -451,6 +535,35 @@ export default function Channels() {
       message.error((e as Error).message)
     } finally {
       setFetchingModels(false)
+    }
+  }
+
+  // 从 OpenCode Go 目录拉取模型（带价格/上下文，比裸 /v1/models 更适合挑选）
+  const fetchGoCatalog = async () => {
+    try {
+      await form.validateFields(['base_url'])
+    } catch {
+      return
+    }
+    const baseURL = form.getFieldValue('base_url') as string
+    if (!isOpenCodeGoURL(baseURL)) {
+      message.warning('BaseURL 不是 OpenCode Go 端点')
+      return
+    }
+    setFetchingCatalog(true)
+    try {
+      const { models } = await channelApi.quotaCatalog(baseURL)
+      setModelOptions(
+        models.map((m) => ({
+          value: m.id,
+          label: `${m.name} · $${m.input_per_million}/${m.output_per_million} · ${m.context ? `${Math.round(m.context / 1000)}K ctx` : '—'}`,
+        })),
+      )
+      message.success(`拉取到 ${models.length} 个 Go 模型`)
+    } catch (e) {
+      message.error((e as Error).message)
+    } finally {
+      setFetchingCatalog(false)
     }
   }
 
@@ -507,6 +620,7 @@ export default function Channels() {
         weight: ch.weight,
         status: ch.status === 1 ? 0 : 1,
         remark: ch.remark,
+        quota_plan: (ch.quota_plan || 'go') as 'go' | 'go-plus' | 'go-teams',
       })
       void load()
     } catch (e) {
@@ -529,11 +643,21 @@ export default function Channels() {
       weight: ch.weight,
       status: ch.status === 1,
       remark: ch.remark,
+      quota_plan: ch.quota_plan || 'go',
     })
     setDrawerOpen(true)
   }, [form])
 
   const showModels = useCallback((ch: Channel) => setModelsChannel(ch), [])
+  const showQuota = useCallback((ch: Channel) => setQuotaChannel(ch), [])
+  const refreshQuota = useCallback(async () => {
+    setQuotaRefreshing(true)
+    try {
+      await loadBalances()
+    } finally {
+      setQuotaRefreshing(false)
+    }
+  }, [loadBalances])
 
   const removeChannel = useCallback(async (ch: Channel) => {
     await channelApi.remove(ch.id)
@@ -616,6 +740,7 @@ export default function Channels() {
                     onEdit={openEdit}
                     onToggle={toggleStatus}
                     onModels={showModels}
+                    onQuota={showQuota}
                     onDelete={removeChannel}
                   />
                 </Reveal>
@@ -686,6 +811,15 @@ export default function Channels() {
           <Form.Item name="api_key" label="API Key" rules={[{ required: true }]}>
             <Input.Password placeholder="sk-..." autoComplete="new-password" />
           </Form.Item>
+          {isOpenCodeGoURL(baseURLWatch || '') && (
+            <Form.Item
+              name="quota_plan"
+              label="OpenCode Go 档位"
+              tooltip="用于把额度百分比换算成美元：目录里每个模型按档位给出 100% 对应的月额度"
+            >
+              <Select options={QUOTA_PLANS} />
+            </Form.Item>
+          )}
           <Form.Item
             name="models"
             label={
@@ -702,6 +836,19 @@ export default function Channels() {
                 >
                   从上游拉取
                 </Button>
+                {isOpenCodeGoURL(baseURLWatch || '') && (
+                  <Button
+                    size="small"
+                    icon={<CloudDownloadOutlined />}
+                    loading={fetchingCatalog}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      void fetchGoCatalog()
+                    }}
+                  >
+                    从 Go 目录
+                  </Button>
+                )}
                 <Button
                   size="small"
                   icon={<CopyOutlined />}
@@ -756,6 +903,15 @@ export default function Channels() {
       >
         {modelsChannel && <ModelPanel models={parseCSV(modelsChannel.models)} />}
       </Drawer>
+
+      <QuotaDrawer
+        open={quotaChannel != null}
+        channel={quotaChannel}
+        entry={quotaChannel ? balances[quotaChannel.id] : undefined}
+        refreshing={quotaRefreshing}
+        onRefresh={() => void refreshQuota()}
+        onClose={() => setQuotaChannel(null)}
+      />
     </Reveal>
   )
 }

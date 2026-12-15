@@ -67,6 +67,9 @@ type RequestLogRepository interface {
 	CostSince(ctx context.Context, since, until time.Time) (float64, int64, error)
 	// CostByDay 按日聚合费用，供预测的日均基准（run-rate）使用。
 	CostByDay(ctx context.Context, since time.Time) ([]DayCost, error)
+	// ChannelModelProfiles 单渠道时间窗内按模型 + 计费口径聚合的调用画像（成功请求），
+	// 供 OpenCode Go 额度换算「还能调用多少次」使用。
+	ChannelModelProfiles(ctx context.Context, channelID int64, since time.Time) ([]ChannelModelProfile, error)
 	// ModelsWithUsage 时间窗内有用量的模型及其用量，按总 token 倒序，最多 limit 条。
 	// 是否「未定价」由 service 层用与计价热路径相同的别名匹配判定：SQL 只能精确同名
 	// 匹配，而价格表键常带厂商前缀（如 zai/glm-5.3-flash），在 SQL 里过滤会误报。
@@ -161,6 +164,17 @@ type DayCost struct {
 	Date     string  `json:"date"` // YYYY-MM-DD（本地时区）
 	Requests int64   `json:"requests"`
 	CostUSD  float64 `json:"cost_usd"`
+}
+
+// ChannelModelProfile 单渠道单模型的调用画像（按上游计费口径分组）。
+type ChannelModelProfile struct {
+	Model            string           `json:"model"`
+	Style            model.UsageStyle `json:"usage_style"`
+	Requests         int64            `json:"requests"`
+	PromptTokens     int64            `json:"prompt_tokens"`
+	CompletionTokens int64            `json:"completion_tokens"`
+	CachedTokens     int64            `json:"cached_tokens"`
+	CacheWriteTokens int64            `json:"cache_write_tokens"`
 }
 
 // ModelUsage 时间窗内有用量的模型及其用量。
@@ -360,10 +374,10 @@ type MemoryStats struct {
 	// Archived 归档的记忆数（不在 Total 内）。
 	Archived int64 `json:"archived"`
 	// Deleted 软删除的记忆数（回收站，不在 Total 内）。
-	Deleted       int64            `json:"deleted"`
-	Links         int64            `json:"links"`
-	ByKind        map[string]int64 `json:"by_kind"`
-	ByNamespace   map[string]int64 `json:"by_namespace"`
+	Deleted     int64            `json:"deleted"`
+	Links       int64            `json:"links"`
+	ByKind      map[string]int64 `json:"by_kind"`
+	ByNamespace map[string]int64 `json:"by_namespace"`
 }
 
 // MemoryJobStatus 记忆分类任务状态（写回 memory_settings 的任务列）。

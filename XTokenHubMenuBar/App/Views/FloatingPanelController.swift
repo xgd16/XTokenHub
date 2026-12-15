@@ -81,7 +81,9 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         panel.backgroundColor = .clear
         // 透明无边框窗口的系统阴影会按**窗口矩形**画出一圈黑框(不是玻璃轮廓),必须关掉。
         panel.hasShadow = false
-        panel.isMovableByWindowBackground = true
+        // 拖动完全由 SwiftUI/拖拽条手动处理(见 WindowDrag):交给窗口服务器拖拽的话,
+        // 拖到屏幕边缘会被系统当成贴边分屏 / 全屏的意图。
+        panel.isMovableByWindowBackground = false
         panel.isReleasedWhenClosed = false
         panel.becomesKeyOnlyIfNeeded = false
         panel.animationBehavior = .utilityWindow

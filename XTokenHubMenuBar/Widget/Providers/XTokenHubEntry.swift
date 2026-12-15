@@ -44,12 +44,13 @@ struct XTokenHubEntry: TimelineEntry {
     /// `channelBalances` 来自字典，顺序不稳定，不排序会让每次刷新换一个渠道打头。
     var balanceCandidates: [ChannelBalance] {
         let ordered = channelBalances.sorted { $0.channelID < $1.channelID }
+        let hasValue: (ChannelBalance) -> Bool = { $0.balance != nil || $0.usage != nil }
         guard let ids = balanceChannelIDs else {
-            return ordered.filter { $0.balance != nil }
+            return ordered.filter(hasValue)
         }
         let selected = Set(ids)
         let picked = ordered.filter { selected.contains($0.channelID) }
-        return picked.filter { $0.balance != nil } + picked.filter { $0.balance == nil }
+        return picked.filter(hasValue) + picked.filter { !hasValue($0) }
     }
 
     /// 单栏展示（Small / Medium 取第一个）用的主余额。

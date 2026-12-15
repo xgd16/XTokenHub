@@ -102,6 +102,9 @@ func main() {
 	channelSvc := service.NewChannelService(chRepo, prober, bus)
 	// 渠道余额查询（DeepSeek 走 API Key；MiMo 走网页 Cookie，端点在平台域名）
 	channelSvc.SetBalanceClient(provider.NewBalanceClient(15 * time.Second))
+	// OpenCode Go 额度：三窗口百分比 + 目录价格，结合近 7 天调用画像换算次数/token
+	channelSvc.SetQuotaClient(provider.NewQuotaClient(15 * time.Second))
+	channelSvc.SetCallProfileSource(logRepo)
 	mimoSvc := service.NewMimoSettingsService(mimoRepo)
 	channelSvc.SetBalanceCookieProvider(mimoSvc.Cookie)
 	if err := mimoSvc.EnsureDefaults(context.Background()); err != nil {

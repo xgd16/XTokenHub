@@ -250,22 +250,33 @@ final class HubStore {
         }
     }
 
-    /// WS 余额推送:直接合并,避免为了一个渠道余额重拉整批。
+    /// WS 余额/额度推送:直接合并,避免为了一个渠道重拉整批。
     private func mergeBalance(_ payload: ChannelBalancePayload) {
         var entry = balances[payload.channelID] ?? ChannelBalance(
             channelID: payload.channelID,
             channelName: payload.channelName,
-            provider: payload.balance.provider,
+            provider: payload.balance?.provider ?? payload.usage?.plan ?? "opencode_go",
             supported: true,
             ok: true,
-            balance: payload.balance,
+            balance: nil,
+            usage: nil,
+            estimate: nil,
+            estimates: nil,
             error: nil,
-            fetchedAt: payload.balance.fetchedAt
+            fetchedAt: nil
         )
-        entry.balance = payload.balance
+        if let balance = payload.balance {
+            entry.balance = balance
+            entry.fetchedAt = balance.fetchedAt
+        }
+        if let usage = payload.usage {
+            entry.usage = usage
+            entry.fetchedAt = usage.fetchedAt
+        }
+        if let estimate = payload.estimate { entry.estimate = estimate }
+        if let estimates = payload.estimates { entry.estimates = estimates }
         entry.ok = true
         entry.error = nil
-        entry.fetchedAt = payload.balance.fetchedAt
         balances[payload.channelID] = entry
     }
 

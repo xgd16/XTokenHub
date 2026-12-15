@@ -262,7 +262,99 @@ struct BalanceInfo: Codable, Equatable, Sendable {
     }
 }
 
-/// 单渠道余额查询结果;supported == false 表示该 BaseURL 无对应余额接口。
+/// OpenCode Go 单个用量窗口(percent 相对该窗口自身额度)。
+struct QuotaMeter: Codable, Equatable, Sendable {
+    var status: String
+    var percent: Double
+    var resetsAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case status, percent
+        case resetsAt = "resets_at"
+    }
+
+    /// 剩余百分比。
+    var remaining: Double { max(0, min(100, 100 - percent)) }
+}
+
+/// Go 目录模型(价格单位 USD / 百万 token)。
+struct QuotaModel: Codable, Equatable, Sendable {
+    var id: String
+    var name: String
+    var context: Int64
+    var inputPerMillion: Double
+    var outputPerMillion: Double
+    var cacheReadPerMillion: Double
+    var monthlyUSD: [String: Double]?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, context
+        case inputPerMillion = "input_per_million"
+        case outputPerMillion = "output_per_million"
+        case cacheReadPerMillion = "cache_read_per_million"
+        case monthlyUSD = "monthly_usd"
+    }
+}
+
+/// 渠道额度快照(provider == "opencode_go")。
+struct QuotaInfo: Codable, Equatable, Sendable {
+    var plan: String
+    var rolling: QuotaMeter
+    var weekly: QuotaMeter
+    var monthly: QuotaMeter
+    var models: [QuotaModel]
+    var fetchedAt: String
+    var catalogAt: String?
+    var catalogError: String?
+
+    enum CodingKeys: String, CodingKey {
+        case plan, rolling, weekly, monthly, models
+        case fetchedAt = "fetched_at"
+        case catalogAt = "catalog_at"
+        case catalogError = "catalog_error"
+    }
+}
+
+/// 额度换算结果:Remaining* 是本月总量,Window* 是当前限流窗口可用量。
+struct QuotaEstimate: Codable, Equatable, Sendable {
+    var model: String
+    var plan: String
+    var remainingUSD: Double
+    var remainingPercent: Double
+    var bindingWindow: String
+    var limited: Bool
+    var remainingCalls: Int64
+    var remainingTokens: Int64
+    var windowUSD: Double
+    var windowCalls: Int64
+    var windowTokens: Int64
+    var avgTokensPerCall: Int64
+    var avgCostPerCall: Double
+    var requestsPerDay: Double
+    var remainingDays: Double
+    var samples: Int64
+    var basis: String
+    var confidence: String
+    var note: String?
+
+    enum CodingKeys: String, CodingKey {
+        case model, plan, limited, samples, basis, confidence, note
+        case remainingUSD = "remaining_usd"
+        case remainingPercent = "remaining_percent"
+        case bindingWindow = "binding_window"
+        case remainingCalls = "remaining_calls"
+        case remainingTokens = "remaining_tokens"
+        case windowUSD = "window_usd"
+        case windowCalls = "window_calls"
+        case windowTokens = "window_tokens"
+        case avgTokensPerCall = "avg_tokens_per_call"
+        case avgCostPerCall = "avg_cost_per_call"
+        case requestsPerDay = "requests_per_day"
+        case remainingDays = "remaining_days"
+    }
+}
+
+/// 单渠道余额/额度查询结果;supported == false 表示该 BaseURL 无对应接口。
 struct ChannelBalance: Codable, Equatable, Identifiable, Sendable {
     var channelID: Int64
     var channelName: String
@@ -270,17 +362,23 @@ struct ChannelBalance: Codable, Equatable, Identifiable, Sendable {
     var supported: Bool
     var ok: Bool
     var balance: BalanceInfo?
+    var usage: QuotaInfo? = nil
+    var estimate: QuotaEstimate? = nil
+    var estimates: [QuotaEstimate]? = nil
     var error: String?
     var fetchedAt: String?
 
     enum CodingKeys: String, CodingKey {
-        case provider, supported, ok, balance, error
+        case provider, supported, ok, balance, usage, estimate, estimates, error
         case channelID = "channel_id"
         case channelName = "channel_name"
         case fetchedAt = "fetched_at"
     }
 
     var id: Int64 { channelID }
+
+    /// 是否有可展示的余额或额度。
+    var hasQuota: Bool { usage != nil }
 }
 
 /// GET /api/v1/channels/balances 响应体。
@@ -349,13 +447,17 @@ struct ThroughputPayload: Codable, Equatable, Sendable {
 }
 
 /// channel.balance_updated 事件载荷:后端拉取成功后推送,面板直接合并。
+/// 余额与额度至少有一个(Go 渠道只有 usage/estimate)。
 struct ChannelBalancePayload: Decodable, Equatable, Sendable {
     var channelID: Int64
     var channelName: String
-    var balance: BalanceInfo
+    var balance: BalanceInfo?
+    var usage: QuotaInfo?
+    var estimate: QuotaEstimate?
+    var estimates: [QuotaEstimate]?
 
     enum CodingKeys: String, CodingKey {
-        case balance
+        case balance, usage, estimate, estimates
         case channelID = "channel_id"
         case channelName = "channel_name"
     }

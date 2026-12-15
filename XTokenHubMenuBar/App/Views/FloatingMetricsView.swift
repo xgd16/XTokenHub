@@ -114,8 +114,9 @@ struct FloatingCardContent: View {
         .panelSurface(cornerRadius: 22, variant: .regular)
         .padding(Self.outerPadding)
         // `NSHostingView` 不会把鼠标事件交给 `isMovableByWindowBackground`,
-        // 必须用 SwiftUI 的窗口拖拽手势显式接管;单击(无位移)则切换完整面板。
-        .gesture(WindowDragGesture())
+        // 必须用 SwiftUI 手势显式接管;拖动走 `directWindowDrag` 手动移动窗口,
+        // 单击(无位移)则切换完整面板。
+        .directWindowDrag()
         .onTapGesture { onToggleDashboard() }
         .contextMenu {
             Button("打开完整面板", systemImage: "rectangle.expand.vertical") { onOpenDashboard() }
@@ -147,13 +148,7 @@ struct FloatingCardContent: View {
                 }
                 Spacer(minLength: 0)
             }
-            // 确定可用的拖动手柄:NSHostingView 默认不把鼠标事件交给窗口背景拖拽。
-            // 拖动结束若位置没变,按单击处理(切换完整面板)。
             .padding(.vertical, 2)
-            .overlay {
-                WindowDragHandle(onTap: onToggleDashboard)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
 
             Button(action: onToggleDashboard) {
                 Image(systemName: "rectangle.expand.vertical")
@@ -167,36 +162,106 @@ struct FloatingCardContent: View {
     }
 }
 
-/// 标题栏/条状内容区拖拽条:直接调用 `NSWindow.performDrag`,不依赖 SwiftUI 的窗口背景拖拽。
-struct WindowDragHandle: NSViewRepresentable {
-    let onTap: () -> Void
+/// 手动拖动窗口,绕开系统的窗口拖拽。
+///
+/// `NSWindow.performDrag(with:)` 与 SwiftUI 的 `WindowDragGesture` 都把拖动交给窗口服务器:
+/// 窗口被拖到屏幕边缘时,系统会把它当成「贴边分屏 / 全屏 / 切换空间」的意图 —— 对常驻浮窗
+/// 来说这些全是误触。这里按鼠标的屏幕位移直接 `setFrameOrigin`,系统窗口管理完全没有机会介入;
+/// 松手后再把窗口夹回可见区,避免拖丢。
+@MainActor
+final class WindowDrag {
+    private let window: NSWindow
+    private let initialOrigin: NSPoint
+    private let initialMouse: NSPoint
+    /// 是否已经越过拖动阈值(避免手抖把单击当成拖动)。
+    private(set) var didMove = false
 
-    func makeNSView(context: Context) -> NSView {
-        let view = DragView()
-        view.onTap = onTap
+    init?(window: NSWindow?) {
+        guard let window else { return nil }
+        self.window = window
+        initialOrigin = window.frame.origin
+        initialMouse = NSEvent.mouseLocation
+    }
+
+    func update() {
+        let mouse = NSEvent.mouseLocation
+        let dx = mouse.x - initialMouse.x
+        let dy = mouse.y - initialMouse.y
+        guard didMove || hypot(dx, dy) >= 1 else { return }
+        didMove = true
+        window.setFrameOrigin(NSPoint(x: initialOrigin.x + dx, y: initialOrigin.y + dy))
+    }
+
+    func finish() {
+        guard didMove else { return }
+        window.setFrame(
+            FloatingPlacement.clampedFrame(
+                window.frame,
+                visibleFrames: NSScreen.screens.map(\.visibleFrame)
+            ),
+            display: true
+        )
+    }
+}
+
+/// 卡片/条状表面的拖动:手势只负责跟踪鼠标,位移交给 `WindowDrag`,
+/// 不触发系统的贴边分屏/全屏。
+///
+/// 整个表面只保留这一条手势链路:之前标题区另叠了一层 NSView 拖拽条,
+/// 点在其上时 SwiftUI 外层的 `.onTapGesture` 与拖拽条的单击回调会同时触发,
+/// 一次点击把完整面板「打开又立刻收起」,表现为闪一下消失。
+extension View {
+    func directWindowDrag() -> some View {
+        modifier(DirectWindowDragModifier())
+    }
+}
+
+private struct DirectWindowDragModifier: ViewModifier {
+    @State private var host = WindowHost()
+    @State private var drag: WindowDrag?
+
+    func body(content: Content) -> some View {
+        content
+            // 零号背景视图只用来拿到宿主窗口(手势本身不接触 NSWindow)。
+            .background(WindowHostReader(host: host).allowsHitTesting(false))
+            .gesture(
+                DragGesture(minimumDistance: 2)
+                    .onChanged { _ in
+                        if drag == nil { drag = WindowDrag(window: host.window) }
+                        drag?.update()
+                    }
+                    .onEnded { _ in
+                        drag?.finish()
+                        drag = nil
+                    }
+            )
+    }
+}
+
+/// 供 SwiftUI 视图弱引用宿主窗口,窗口替换时跟随。
+private final class WindowHost {
+    weak var window: NSWindow?
+}
+
+private struct WindowHostReader: NSViewRepresentable {
+    let host: WindowHost
+
+    func makeNSView(context: Context) -> ReaderView {
+        let view = ReaderView()
+        view.host = host
         return view
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {
-        (nsView as? DragView)?.onTap = onTap
+    func updateNSView(_ nsView: ReaderView, context: Context) {
+        nsView.host = host
     }
 
-    private final class DragView: NSView {
-        var onTap: (() -> Void)?
+    final class ReaderView: NSView {
+        var host: WindowHost?
 
-        /// 非激活态下的第一下点击也要能拖动/切换面板(菜单栏 App 几乎总是非激活态)。
-        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-        override func mouseDown(with event: NSEvent) {
-            let before = window?.frame.origin
-            window?.performDrag(with: event)
-            // performDrag 在拖动结束后返回:位置没变就是一次单击。
-            guard let before, let after = window?.frame.origin else { return }
-            if hypot(after.x - before.x, after.y - before.y) < 1 {
-                onTap?()
-            }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            host?.window = window
         }
-
-        override var mouseDownCanMoveWindow: Bool { true }
     }
 }

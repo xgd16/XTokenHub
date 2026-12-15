@@ -581,7 +581,7 @@ private struct ChannelBalanceRow: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(channel.isEnabled ? .primary : .secondary)
                     .lineLimit(1)
-                Text(channel.provider == "anthropic" ? "Anthropic" : "OpenAI 兼容")
+                Text(entry?.usage.map { "OpenCode Go · \($0.plan)" } ?? (channel.provider == "anthropic" ? "Anthropic" : "OpenAI 兼容"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -595,34 +595,28 @@ private struct ChannelBalanceRow: View {
     }
 
     private var balanceText: String {
-        guard let entry, entry.supported else { return "—" }
-        guard entry.ok, let info = entry.balance else { return "查询失败" }
-        return MoneyFormatter.formatBalance(info.total, currency: info.currency)
+        QuotaFormatter.compactText(entry)
     }
 
     private var balanceTint: Color {
-        guard let entry, entry.supported else { return .secondary }
-        guard entry.ok, let info = entry.balance else { return .red }
+        guard let entry else { return .secondary }
+        guard entry.ok else { return .red }
+        if let usage = entry.usage {
+            let left = QuotaFormatter.tightestRemaining(usage)
+            if left < 20 { return .red }
+            if left < 50 { return .orange }
+            return .primary
+        }
+        guard let info = entry.balance else { return .secondary }
         return info.isAvailable ? .primary : .red
     }
 
     private var balanceHelp: String {
-        guard let entry else { return "余额查询中…" }
-        guard entry.supported else { return "该渠道不支持余额查询" }
-        guard entry.ok, let info = entry.balance else { return entry.error ?? "查询失败" }
-
-        var lines = [
-            "总额 " + MoneyFormatter.formatBalance(info.total, currency: info.currency),
-            "赠金 " + MoneyFormatter.formatBalance(info.granted, currency: info.currency),
-            "充值 " + MoneyFormatter.formatBalance(info.toppedUp, currency: info.currency),
-        ]
+        var text = QuotaFormatter.helpText(entry)
         // 后端零值时间(0001-01-01)不展示
-        if let at = HubDate.parseRFC3339(entry.fetchedAt ?? ""), at.timeIntervalSince1970 > 0 {
-            lines.append("拉取于 \(at.formatted(date: .abbreviated, time: .shortened))")
+        if let at = HubDate.parseRFC3339(entry?.fetchedAt ?? ""), at.timeIntervalSince1970 > 0 {
+            text += "\n拉取于 \(at.formatted(date: .abbreviated, time: .shortened))"
         }
-        if !info.isAvailable {
-            lines.append("账户当前无可用于 API 调用的余额")
-        }
-        return lines.joined(separator: "\n")
+        return text
     }
 }

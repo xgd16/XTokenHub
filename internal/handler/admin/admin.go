@@ -132,10 +132,27 @@ func (h *ChannelHandler) Balances(c *gin.Context) {
 	resp.OK(c, gin.H{"items": entries})
 }
 
+// QuotaCatalog GET /api/v1/channels/quota/catalog?base_url=...
+// 返回 OpenCode Go 的富模型目录（价格 / 上下文 / 各档月额度），供渠道编辑时勾选模型。
+func (h *ChannelHandler) QuotaCatalog(c *gin.Context) {
+	baseURL := c.Query("base_url")
+	if baseURL == "" {
+		resp.Fail(c, errs.New(errs.CodeInvalidParams, "缺少 base_url"))
+		return
+	}
+	models, err := h.svc.QuotaCatalog(c.Request.Context(), baseURL)
+	if err != nil {
+		resp.Fail(c, err)
+		return
+	}
+	resp.OK(c, gin.H{"models": models})
+}
+
 // LookupModels POST /api/v1/channels/lookup-models
 // 用给定凭据拉取上游模型列表（渠道可尚未创建，供新建渠道时选择真实模型）。
 // provider 可省略，按 base_url 自动推断接口风格。
-func (h *ChannelHandler) LookupModels(c *gin.Context) {	var in struct {
+func (h *ChannelHandler) LookupModels(c *gin.Context) {
+	var in struct {
 		Provider model.ProviderType `json:"provider"`
 		BaseURL  string             `json:"base_url" binding:"required,url,max=512"`
 		APIKey   string             `json:"api_key" binding:"required,max=256"`

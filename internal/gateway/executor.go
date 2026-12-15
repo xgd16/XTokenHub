@@ -323,7 +323,7 @@ func (e *Executor) handleNonStream(ctx context.Context, w http.ResponseWriter, r
 	var err error
 	if cand.Mode == model.ForwardNativePassthrough {
 		var status int
-		upstreamBody, status, err = e.sendNonStream(ctx, ch, up, e.rewriteUpstreamBody(ctx, withModel(req.Body, upModel), up, upModel), req.ClientHeader)
+		upstreamBody, status, err = e.sendNonStream(ctx, ch, up, e.rewriteUpstreamBody(ctx, withModel(req.Body, upModel), up, upModel), openCodeClientHeaders(ch, req))
 		log.UpstreamStatus = status
 	} else {
 		var convBody []byte
@@ -424,7 +424,7 @@ func (e *Executor) handleStream(ctx context.Context, w http.ResponseWriter, req 
 		}
 	}
 
-	resp, err := e.client.DoStream(ctx, ch.BaseURL, ch.Provider, ch.APIKey, up, upstreamBody, req.ClientHeader)
+	resp, err := e.client.DoStream(ctx, ch.BaseURL, ch.Provider, ch.APIKey, up, upstreamBody, openCodeClientHeaders(ch, req))
 	if err != nil {
 		return err
 	}
@@ -594,7 +594,29 @@ func (e *Executor) sendConverted(ctx context.Context, ch *model.Channel, up mode
 	if err != nil {
 		return nil, 0, err
 	}
-	return e.sendNonStream(ctx, ch, up, body, req.ClientHeader)
+	return e.sendNonStream(ctx, ch, up, body, openCodeClientHeaders(ch, req))
+}
+
+// openCodeClientHeaders 为 OpenCode Go/opencode 渠道派生稳定的 x-opencode-session：
+// 同一入站会话（X-Session-Id 等，见 SessionHeaderConfig）始终映射到同一个上游 session，
+// 让 Go 侧的路由与 prompt cache 能跨请求复用。入站已显式携带该头时原样保留。
+// 非 opencode 渠道直接返回原头，不引入额外分配。
+func openCodeClientHeaders(ch *model.Channel, req *Request) http.Header {
+	if req == nil {
+		return nil
+	}
+	if ch == nil || req.SessionID == "" || !provider.IsOpenCodeGo(ch.BaseURL) {
+		return req.ClientHeader
+	}
+	if req.ClientHeader != nil && req.ClientHeader.Get("x-opencode-session") != "" {
+		return req.ClientHeader
+	}
+	h := req.ClientHeader.Clone()
+	if h == nil {
+		h = http.Header{}
+	}
+	h.Set("x-opencode-session", provider.OpenCodeSessionID(req.SessionID))
+	return h
 }
 
 // sendConvertedBody 构造转换后的上游请求体（upModel 为实际上游模型），

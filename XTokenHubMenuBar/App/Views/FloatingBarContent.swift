@@ -36,7 +36,7 @@ struct FloatingBarContent: View {
         .padding(.vertical, 6)
         .panelSurface(cornerRadius: Self.cornerRadius, variant: .regular)
         .padding(Self.outerPadding)
-        .gesture(WindowDragGesture())
+        .directWindowDrag()
         .onTapGesture { onToggleDashboard() }
         .contextMenu {
             Button("打开完整面板", systemImage: "rectangle.expand.vertical") { onOpenDashboard() }
@@ -48,7 +48,7 @@ struct FloatingBarContent: View {
         }
     }
 
-    /// 状态点 + 指标串:整块叠 `WindowDragHandle`,拖动移动、单击切换面板。
+    /// 状态点 + 指标串:整块走外层 `directWindowDrag`,拖动移动、单击切换面板。
     private var leading: some View {
         HStack(spacing: 6) {
             Circle()
@@ -78,11 +78,5 @@ struct FloatingBarContent: View {
             }
         }
         .padding(.vertical, 1)
-        // 确定可用的拖动手柄:NSHostingView 默认不把鼠标事件交给窗口背景拖拽。
-        // 拖动结束若位置没变,按单击处理(切换完整面板)。
-        .overlay {
-            WindowDragHandle(onTap: onToggleDashboard)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
     }
 }

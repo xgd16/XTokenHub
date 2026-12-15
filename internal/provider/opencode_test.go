@@ -162,3 +162,20 @@ func TestSetUpstreamHeaders(t *testing.T) {
 		t.Errorf("显式 key 应优先, got %q", got)
 	}
 }
+
+func TestOpenCodeSessionIDStable(t *testing.T) {
+	a := OpenCodeSessionID("session-abc")
+	b := OpenCodeSessionID("session-abc")
+	if a != b {
+		t.Fatalf("同一会话应得到相同 ID: %q != %q", a, b)
+	}
+	if a == OpenCodeSessionID("session-def") {
+		t.Fatalf("不同会话不应碰撞")
+	}
+	if !regexp.MustCompile(`^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$`).MatchString(a) {
+		t.Fatalf("ID 格式不符合 CLI 约定: %q", a)
+	}
+	if OpenCodeSessionID("") == "" {
+		t.Fatalf("空会话应回退随机 ID")
+	}
+}

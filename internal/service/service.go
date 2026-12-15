@@ -4,6 +4,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,11 +24,18 @@ type ChannelService struct {
 	bus    *eventbus.Bus
 
 	// 余额查询（见 balance.go）：client 为 nil 时所有渠道视为不支持。
-	balMu     sync.Mutex
-	balClient *provider.BalanceClient
-	balKind   func(string) provider.BalanceProviderKind
-	balCookie func(ctx context.Context) (string, error) // MiMo 等网页凭证提供方
-	balCache  map[int64]balanceCacheEntry
+	balMu       sync.Mutex
+	balClient   *provider.BalanceClient
+	quotaClient *provider.QuotaClient // OpenCode Go 额度查询（nil = 不支持）
+	balKind     func(string) provider.BalanceProviderKind
+	balCookie   func(ctx context.Context) (string, error) // MiMo 等网页凭证提供方
+	balCache    map[int64]balanceCacheEntry
+	profiles    CallProfileSource // 近 7 天调用画像（额度换算用，nil = 不估算）
+}
+
+// CallProfileSource 单渠道调用画像来源（由请求日志仓储实现）。
+type CallProfileSource interface {
+	ChannelModelProfiles(ctx context.Context, channelID int64, since time.Time) ([]repository.ChannelModelProfile, error)
 }
 
 // NewChannelService 构造渠道服务。
@@ -48,6 +56,8 @@ type CreateInput struct {
 	Weight    *int                 `json:"weight"`
 	Status    *model.ChannelStatus `json:"status"`
 	Remark    string               `json:"remark" binding:"max=512"`
+	// QuotaPlan OpenCode Go 订阅档位（go / go-plus / go-teams）；非 Go 渠道忽略。
+	QuotaPlan string `json:"quota_plan" binding:"max=16"`
 }
 
 // resolveProvider 补全/校验接口风格。
@@ -69,6 +79,16 @@ func (s *CreateInput) apply(ch *model.Channel) {
 	ch.APIKey = s.APIKey
 	ch.Models = joinModels(s.Models)
 	ch.Remark = s.Remark
+	if provider.IsOpenCodeGo(s.BaseURL) {
+		// 更新时未携带档位（旧客户端/局部更新）保留原值，避免把 Go Plus 悄悄降回 Go。
+		if strings.TrimSpace(s.QuotaPlan) != "" {
+			ch.QuotaPlan = model.NormalizeQuotaPlan(s.QuotaPlan)
+		} else if ch.QuotaPlan == "" {
+			ch.QuotaPlan = model.QuotaPlanGo
+		}
+	} else {
+		ch.QuotaPlan = ""
+	}
 	if s.Priority != nil {
 		ch.Priority = *s.Priority
 	}
@@ -153,6 +173,24 @@ func (s *ChannelService) List(ctx context.Context, p pagination.Params) ([]model
 // 子路径 BaseURL（如 DeepSeek 的 https://api.deepseek.com/anthropic）自身无列表接口时，降级尝试主域名。
 func (s *ChannelService) LookupModels(ctx context.Context, providerType model.ProviderType, baseURL, apiKey string) ([]string, error) {
 	return s.prober.FetchModelsFallback(ctx, baseURL, providerType, apiKey)
+}
+
+// QuotaCatalog 拉取 OpenCode Go 模型目录（含价格与各档月额度），供渠道编辑时选模型。
+func (s *ChannelService) QuotaCatalog(ctx context.Context, baseURL string) ([]provider.QuotaModel, error) {
+	if !provider.IsOpenCodeGo(baseURL) {
+		return nil, errs.New(errs.CodeInvalidParams, "仅 OpenCode Go 渠道支持该目录")
+	}
+	s.balMu.Lock()
+	client := s.quotaClient
+	s.balMu.Unlock()
+	if client == nil {
+		return nil, errs.New(errs.CodeInternal, "额度查询未启用")
+	}
+	catalog, err := client.FetchCatalog(ctx, baseURL)
+	if err != nil {
+		return nil, errs.Wrap(errs.CodeUpstream, "拉取 Go 模型目录失败", err)
+	}
+	return catalog.Models, nil
 }
 
 // Probe 触发渠道原生协议探测并更新库，返回报告。

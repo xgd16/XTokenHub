@@ -489,7 +489,7 @@ struct ChannelAndCostDecodingTests {
         }
         #expect(p.channelID == 3)
         #expect(p.channelName == "DeepSeek")
-        #expect(p.balance.total == 110.5)
+        #expect(p.balance?.total == 110.5)
     }
 
     /// 载荷畸形时降级为 channelUpdated,仍能触发重拉。

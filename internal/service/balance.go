@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"xtokenhub/internal/model"
 	"xtokenhub/internal/pkg/logger"
 	"xtokenhub/internal/provider"
+	"xtokenhub/internal/repository"
 )
 
 // 余额查询：批量拉取各渠道上游账户余额（当前支持 DeepSeek，按 BaseURL host 推断），
@@ -29,16 +31,22 @@ type balanceCacheEntry struct {
 	expires time.Time
 }
 
-// BalanceEntry 单渠道余额查询结果。
+// BalanceEntry 单渠道余额/额度查询结果。
 type BalanceEntry struct {
-	ChannelID   int64                      `json:"channel_id"`
-	ChannelName string                     `json:"channel_name"`
+	ChannelID   int64                        `json:"channel_id"`
+	ChannelName string                       `json:"channel_name"`
 	Provider    provider.BalanceProviderKind `json:"provider"` // 空 = 该 BaseURL 无对应余额接口
-	Supported   bool                       `json:"supported"`
-	OK          bool                       `json:"ok"`
-	Balance     *provider.BalanceInfo      `json:"balance,omitempty"`
-	Error       string                     `json:"error,omitempty"`
-	FetchedAt   time.Time                  `json:"fetched_at,omitempty"`
+	Supported   bool                         `json:"supported"`
+	OK          bool                         `json:"ok"`
+	Balance     *provider.BalanceInfo        `json:"balance,omitempty"`
+	// Usage OpenCode Go 三窗口用量（provider=opencode_go 时）。
+	Usage *provider.QuotaInfo `json:"usage,omitempty"`
+	// Estimate 主模型（近 7 天用量最大）的额度换算；样本不足时仅含百分比。
+	Estimate *provider.QuotaEstimate `json:"estimate,omitempty"`
+	// Estimates 渠道已配置/有调用的每个模型各一条，供额度抽屉展示。
+	Estimates []provider.QuotaEstimate `json:"estimates,omitempty"`
+	Error     string                   `json:"error,omitempty"`
+	FetchedAt time.Time                `json:"fetched_at,omitempty"`
 }
 
 // SetBalanceClient 注入余额查询客户端（nil = 关闭余额查询）。
@@ -46,6 +54,22 @@ func (s *ChannelService) SetBalanceClient(c *provider.BalanceClient) {
 	s.balMu.Lock()
 	defer s.balMu.Unlock()
 	s.balClient = c
+	s.balCache = map[int64]balanceCacheEntry{}
+}
+
+// SetQuotaClient 注入 OpenCode Go 额度查询客户端（nil = 关闭额度查询）。
+func (s *ChannelService) SetQuotaClient(c *provider.QuotaClient) {
+	s.balMu.Lock()
+	defer s.balMu.Unlock()
+	s.quotaClient = c
+	s.balCache = map[int64]balanceCacheEntry{}
+}
+
+// SetCallProfileSource 注入近 7 天调用画像来源（nil = 只显示百分比，不换算次数）。
+func (s *ChannelService) SetCallProfileSource(src CallProfileSource) {
+	s.balMu.Lock()
+	defer s.balMu.Unlock()
+	s.profiles = src
 	s.balCache = map[int64]balanceCacheEntry{}
 }
 
@@ -93,6 +117,7 @@ func (s *ChannelService) Balances(ctx context.Context) ([]BalanceEntry, error) {
 
 	s.balMu.Lock()
 	client := s.balClient
+	quotaClient := s.quotaClient
 	kindOf := s.balKind
 	now := time.Now()
 	entries := make([]BalanceEntry, 0, len(channels))
@@ -107,7 +132,13 @@ func (s *ChannelService) Balances(ctx context.Context) ([]BalanceEntry, error) {
 			kind = kindOf(ch.BaseURL)
 		}
 		entry := BalanceEntry{ChannelID: ch.ID, ChannelName: ch.Name, Provider: kind}
-		if kind == "" || client == nil {
+		supported := kind != ""
+		if kind == provider.BalanceProviderOpenCodeGo {
+			supported = quotaClient != nil
+		} else if kind != "" {
+			supported = client != nil
+		}
+		if !supported {
 			entries = append(entries, entry) // unsupported
 			continue
 		}
@@ -132,7 +163,12 @@ func (s *ChannelService) Balances(ctx context.Context) ([]BalanceEntry, error) {
 			go func(j job) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				entry := s.fetchBalance(ctx, client, j.ch, j.kind)
+				var entry BalanceEntry
+				if j.kind == provider.BalanceProviderOpenCodeGo {
+					entry = s.fetchQuota(ctx, quotaClient, j.ch)
+				} else {
+					entry = s.fetchBalance(ctx, client, j.ch, j.kind)
+				}
 				mu.Lock()
 				entries = append(entries, entry)
 				mu.Unlock()
@@ -187,6 +223,165 @@ func (s *ChannelService) fetchBalance(ctx context.Context, client *provider.Bala
 	}
 	s.cacheBalance(ch.ID, entry, err != nil)
 	return entry
+}
+
+// 额度估算参数：调用画像取近 7 天；单渠道最多为 12 个模型出估算（避免目录过大撑爆响应）。
+const (
+	quotaEstimateWindow    = 7 * 24 * time.Hour
+	quotaMaxEstimateModels = 12
+)
+
+// fetchQuota 查询 OpenCode Go 三窗口用量，并结合目录价格与近 7 天调用画像换算次数/token。
+//
+// 降级策略：
+//   - 用量查询失败 → 整条失败（没有百分比就无法展示额度）；
+//   - 目录查询失败 → 仍返回百分比，CatalogError 带上原因；
+//   - 无调用画像 / 模型不在目录 → 只返回百分比，不编造次数。
+func (s *ChannelService) fetchQuota(ctx context.Context, client *provider.QuotaClient, ch model.Channel) BalanceEntry {
+	entry := BalanceEntry{
+		ChannelID: ch.ID, ChannelName: ch.Name, Provider: provider.BalanceProviderOpenCodeGo,
+		Supported: true, FetchedAt: time.Now(),
+	}
+	plan := model.NormalizeQuotaPlan(ch.QuotaPlan)
+	usage, err := client.FetchUsage(ctx, ch.BaseURL, ch.APIKey)
+	if err != nil {
+		entry.Error = err.Error()
+		s.cacheBalance(ch.ID, entry, true)
+		return entry
+	}
+	info := &provider.QuotaInfo{
+		Plan:      plan,
+		Rolling:   usage.Rolling,
+		Weekly:    usage.Weekly,
+		Monthly:   usage.Monthly,
+		FetchedAt: usage.FetchedAt,
+	}
+
+	catalog, cerr := client.FetchCatalog(ctx, ch.BaseURL)
+	if cerr != nil {
+		info.CatalogError = cerr.Error()
+	} else if catalog != nil {
+		at := catalog.FetchedAt
+		info.CatalogAt = &at
+	}
+
+	s.balMu.Lock()
+	profileSrc := s.profiles
+	s.balMu.Unlock()
+	var profiles []repository.ChannelModelProfile
+	if profileSrc != nil {
+		if ps, perr := profileSrc.ChannelModelProfiles(ctx, ch.ID, time.Now().Add(-quotaEstimateWindow)); perr != nil {
+			logger.L("channel").Warn("channel model profiles failed", "channel", ch.Name, logger.Err(perr))
+		} else {
+			profiles = ps
+		}
+	}
+	byModel := make(map[string][]repository.ChannelModelProfile, len(profiles))
+	for _, p := range profiles {
+		key := strings.ToLower(strings.TrimSpace(p.Model))
+		byModel[key] = append(byModel[key], p)
+	}
+
+	models := quotaEstimateModels(ch, catalog, profiles)
+	if models == nil {
+		models = []provider.QuotaModel{} // 序列化为 []，避免 Swift/前端把 null 当数组解码失败
+	}
+	info.Models = models
+	entries := make([]provider.QuotaEstimate, 0, len(models))
+	for _, m := range models {
+		entries = append(entries, provider.EstimateQuota(provider.QuotaEstimateInput{
+			Plan:     plan,
+			Usage:    *usage,
+			Model:    m,
+			Profiles: toCallProfiles(m.ID, byModel[strings.ToLower(m.ID)]),
+			Now:      time.Now(),
+		}))
+	}
+	if len(entries) > 0 {
+		entry.Estimates = entries
+		primary := entries[0]
+		for _, e := range entries[1:] {
+			if e.Samples > primary.Samples {
+				primary = e
+			}
+		}
+		entry.Estimate = &primary
+	}
+	entry.Usage = info
+	entry.OK = true
+	entry.FetchedAt = usage.FetchedAt
+
+	if s.bus != nil {
+		s.bus.Publish(eventbus.EventChannelBalance, map[string]any{
+			"channel_id": ch.ID, "channel_name": ch.Name,
+			"usage": info, "estimate": entry.Estimate, "estimates": entry.Estimates,
+		})
+	}
+	logger.L("channel").Info("quota fetched",
+		"channel", ch.Name, "plan", plan,
+		"rolling", usage.Rolling.Percent, "weekly", usage.Weekly.Percent, "monthly", usage.Monthly.Percent,
+		"models", len(info.Models))
+	s.cacheBalance(ch.ID, entry, false)
+	return entry
+}
+
+// quotaEstimateModels 选出需要出估算的模型：
+//   - 渠道配置了模型：只取目录里存在的配置模型；
+//   - 渠道未配置（=全部）：取近 7 天有用量的模型；
+//   - 都没有则不出估算（避免拿目录里没用过的模型编数字）。
+func quotaEstimateModels(ch model.Channel, catalog *provider.QuotaCatalog, profiles []repository.ChannelModelProfile) []provider.QuotaModel {
+	if catalog == nil || len(catalog.Models) == 0 {
+		return nil
+	}
+	index := make(map[string]provider.QuotaModel, len(catalog.Models))
+	for _, m := range catalog.Models {
+		index[strings.ToLower(m.ID)] = m
+	}
+	out := make([]provider.QuotaModel, 0, 8)
+	seen := map[string]bool{}
+	add := func(id string) {
+		key := strings.ToLower(strings.TrimSpace(id))
+		if key == "" || seen[key] {
+			return
+		}
+		if m, ok := index[key]; ok {
+			seen[key] = true
+			out = append(out, m)
+		}
+	}
+	if configured := ch.ModelList(); len(configured) > 0 {
+		for _, id := range configured {
+			add(id)
+		}
+	} else {
+		for _, p := range profiles {
+			add(p.Model)
+		}
+	}
+	if len(out) > quotaMaxEstimateModels {
+		out = out[:quotaMaxEstimateModels]
+	}
+	return out
+}
+
+// toCallProfiles 把仓储画像转成 provider 估算输入（同一模型可能有多种计费口径）。
+func toCallProfiles(modelID string, ps []repository.ChannelModelProfile) []provider.CallProfile {
+	if len(ps) == 0 {
+		return nil
+	}
+	out := make([]provider.CallProfile, 0, len(ps))
+	for _, p := range ps {
+		out = append(out, provider.CallProfile{
+			Model:            modelID,
+			Style:            p.Style,
+			Requests:         p.Requests,
+			PromptTokens:     p.PromptTokens,
+			CompletionTokens: p.CompletionTokens,
+			CachedTokens:     p.CachedTokens,
+			CacheWriteTokens: p.CacheWriteTokens,
+		})
+	}
+	return out
 }
 
 // cacheBalance 写入余额缓存：失败短缓存防超时风暴，成功长缓存。

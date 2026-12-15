@@ -13,6 +13,8 @@ import WidgetKit
 /// `com.apple.security.application-groups` 是受限权限，构建期即被拒绝。
 enum WidgetDataProvider {
     static let widgetKind = "XTokenHubWidget"
+    /// OpenCode Go 额度专用小组件。
+    static let goWidgetKind = "OpenCodeGoWidget"
 
     /// 服务地址默认值与主 App 的默认数据来源保持一致。
     static let defaultBaseURL = "http://127.0.0.1:9192"
@@ -105,6 +107,7 @@ enum WidgetDataProvider {
     /// 通知系统重新生成 Widget 时间线（主 App 数据变化时调用）。
     static func reloadWidgets() {
         WidgetCenter.shared.reloadTimelines(ofKind: widgetKind)
+        WidgetCenter.shared.reloadTimelines(ofKind: goWidgetKind)
     }
 
     /// 北京时区的当前年份（年历按年拉取；与 PeakWindow 判定时区同口径）。
@@ -193,17 +196,20 @@ enum WidgetDataProvider {
             async let modelTask = api.modelTop(since: midnight)
             async let costTask = api.costForecast(period: "today")
             async let trendTask = api.trend(hours: 24, bucket: "hour")
+            // 渠道余额/Go 额度：与主数据并发；主 App 未运行时直连也能取到（失败不影响主数据）
+            async let balancesTask = api.channelBalances()
 
             let (summary, models, cost, trend) = try await (summaryTask, modelTask, costTask, trendTask)
 
             // 计费设置失败时回退 USD，不拖垮主数据
             let billing = try? await api.billing()
+            let balances = (try? await balancesTask)?.items ?? []
 
             var snapshot = WidgetSnapshot(
                 summary: summary,
                 costToday: cost,
                 modelTop: Array(models.prefix(5)),
-                channelBalances: [],
+                channelBalances: balances,
                 peakPrices: [],
                 trend: trend,
                 sourceName: displayName(for: url),

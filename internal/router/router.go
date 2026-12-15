@@ -64,6 +64,7 @@ func Register(engine *gin.Engine, d *Deps) {
 		api.POST("/channels", d.Channels.Create)
 		api.POST("/channels/lookup-models", d.Channels.LookupModels)
 		api.GET("/channels/balances", d.Channels.Balances)
+		api.GET("/channels/quota/catalog", d.Channels.QuotaCatalog)
 		api.GET("/channels/:id", d.Channels.Get)
 		api.PUT("/channels/:id", d.Channels.Update)
 		api.DELETE("/channels/:id", d.Channels.Delete)

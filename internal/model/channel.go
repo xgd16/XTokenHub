@@ -73,6 +73,9 @@ type Channel struct {
 	Remark      string        `gorm:"size:512" json:"remark"`
 	LastProbeAt *time.Time    `json:"last_probe_at"`
 	ProbeResult string        `gorm:"size:1024" json:"probe_result"` // 最近一次探测详情
+	// QuotaPlan OpenCode Go 订阅档位（go / go-plus / go-teams）：决定额度百分比换算成
+	// 美元时使用目录里的哪一档月额度。空串按 go 处理，非 Go 渠道忽略。
+	QuotaPlan string `gorm:"size:16;not null;default:''" json:"quota_plan"`
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`

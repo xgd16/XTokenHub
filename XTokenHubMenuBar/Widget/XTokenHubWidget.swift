@@ -7,7 +7,8 @@ import SwiftUI
 /// - Small (170×170): 今日速览
 /// - Medium (358×170): 今日统计 + 趋势图
 /// - Large (358×358): 完整仪表盘
-@main
+///
+/// 入口在 `XTokenHubWidgetBundle`（与 OpenCode Go 额度小组件共用一个扩展）。
 struct XTokenHubWidget: Widget {
     let kind = WidgetDataProvider.widgetKind
 

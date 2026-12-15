@@ -158,8 +158,9 @@ GET    /api/v1/ws                     WebSocket real-time push
 GET    /api/v1/channels               Channel list (paginated)
 POST   /api/v1/channels               Create channel
 POST   /api/v1/channels/lookup-models Pull upstream model list {provider, base_url, api_key}
-GET    /api/v1/channels/balances      Batch channel balance query (provider detected by BaseURL host;
-                                      currently DeepSeek only, 5-minute TTL cache + WS push)
+GET    /api/v1/channels/balances      Batch channel balance/quota query (provider detected by BaseURL;
+                                      DeepSeek / MiMo / OpenCode Go, 5-minute TTL + WS push)
+GET    /api/v1/channels/quota/catalog OpenCode Go model catalog (prices / context / monthly allowances)
 GET    /api/v1/channels/:id
 PUT    /api/v1/channels/:id
 DELETE /api/v1/channels/:id
@@ -233,10 +234,17 @@ curl http://localhost:8080/v1/messages \
 ## Channel Balance Queries
 
 - The balance column on the "Channel Management" page: the provider is detected from the channel's BaseURL host; a known provider is queried with the channel's own API key (`GET /api/v1/channels/balances` returns in batch);
-- Currently supports **DeepSeek** only (official `GET /user/balance`, showing total/grant/top-up breakdown, CNY/USD); other channels show "—";
-- Detection uses only the host (e.g. `api.deepseek.com`) — paths are ignored to avoid misjudging relays whose path mentions a provider name; BaseURLs with `/v1` or `/anthropic` mount segments are stripped to the main domain root for the query;
+- Supports **DeepSeek** (`GET /user/balance`, showing total/grant/top-up breakdown, CNY/USD), **Xiaomi MiMo** (web-console cookie), and **OpenCode Go** quotas;
+- **OpenCode Go** (`opencode.ai/inference/go` or the legacy `opencode.ai/zen/go`):
+  - Reads the three usage windows from `GET /inference/go/v1/usage` (rolling 5h / weekly / monthly percentages, plus reset times);
+  - Joins the model catalog at `/inference/go/v1/models` for input/output/cache prices, context limits and the monthly allowance of each plan tier;
+  - Converts the remaining percentage into dollars, estimated calls, tokens and days left using the gateway's own 7-day token profile (per channel + model), including the catalog's peak-hour multipliers;
+  - The plan tier is per channel (`quota_plan`: `go` / `go-plus` / `go-teams`, default `go`); the model list can be picked from the Go catalog in the edit drawer;
+  - Channel card shows the three remaining percentages and estimated calls; the quota drawer shows a per-model breakdown (`remaining USD`, calls, current-window calls, sample size);
+  - A 401 `api_key_expired` is surfaced as an actionable error instead of a generic failure;
+- Detection uses only the host (e.g. `api.deepseek.com`), except OpenCode Go where the `/inference/go` or `/zen/go` path is required; BaseURLs with `/v1` or `/anthropic` mount segments are stripped to the main domain root for the query;
 - Results carry a 5-minute TTL cache (short 1-minute cache on failure); successful fetches refresh live via WS `channel.balance_updated`; updating/deleting a channel invalidates the cache;
-- Zhipu Coding plans (window percentage), Xiaomi MiMo (Cookie auth only), and OpenCode Go/Zen (no public API) are not yet supported — see "Known Limitations".
+- Zhipu Coding plans (window percentage) and OpenCode Zen pay-as-you-go balances are not yet supported — see "Known Limitations".
 
 ## Agent Memory Bank
 
@@ -406,7 +414,7 @@ cd frontend && pnpm test:run   # Vitest (WS reconnect/backoff, formatting, data 
 ## Known Limitations
 
 - The conversion path supports text chat only (tool calls, multimodal, cache_control and other complex payloads require native passthrough channels);
-- Balance queries currently support DeepSeek only (official API); Zhipu Coding plan usage is an undocumented API (returns window percentage), Xiaomi MiMo balance requires web-cookie auth that expires in about a day, and OpenCode Go/Zen expose no public balance API — none are integrated;
+- Balance queries support DeepSeek (official API), Xiaomi MiMo (web-cookie auth, expires in about a day) and OpenCode Go quotas; Zhipu Coding plan usage (undocumented window percentages) and OpenCode Zen pay-as-you-go balances are not integrated; Go quota endpoints are undocumented upstream and may change — the client isolates them in `internal/provider/opencode_go.go`;
 - Local token estimation is heuristic (CJK ≈ 1.5 chars/token, Latin ≈ 4 chars/token), only as a fallback when upstreams don't report usage;
 - Gateway API keys are supported (auth + per-caller stats, see above); the admin `/api/v1` still has no login auth — for self-hosted intranet use, apply your own network isolation. Keys are stored in plaintext (same as provider keys);
 - Cache hit rate and per-key aggregation are based on RequestLog snapshots; after a key is deleted, its historical usage remains under its name;
