@@ -5,7 +5,7 @@ import SwiftUI
 ///
 /// 两种形态共用浮窗指标与窗口位置:
 /// - `.card` 两列迷你统计卡(默认);
-/// - `.bar` 单行条状,高度约 32pt,尽量少占竖向空间。
+/// - `.bar` 紧凑摘要条,约 30pt 高,只露两个核心读数与必要的状态微标。
 ///
 /// 窗口本身透明、后面没有第二层系统玻璃,所以两种形态都用 `.regular` 档位保证壁纸上的可读性。
 /// 单击切换完整面板(展开/收起),拖动移动位置;右键菜单提供样式切换与设置等操作。
@@ -13,11 +13,11 @@ struct FloatingMetricsView: View {
     @Environment(HubStore.self) private var store
     @Environment(AppSettings.self) private var settings
 
-    /// 单击卡片/条状/右上角按钮:打开或收起完整面板。
+    /// 单击卡片、紧凑条或卡片右上角按钮:打开或收起完整面板。
     let onToggleDashboard: () -> Void
     /// 右键菜单「打开完整面板」:总是打开/置前(不因已打开而收起)。
     let onOpenDashboard: () -> Void
-    /// 条状内容宽度随数据变化(吞吐/花费位数)时,请控制器重新量窗口尺寸。
+    /// 紧凑条内容宽度随读数/状态微标变化时,请控制器重新量窗口尺寸。
     let onNeedsRefit: () -> Void
 
     var body: some View {
@@ -48,10 +48,10 @@ struct FloatingMetricsView: View {
                 onHide: { settings.setFloatingWindowVisible(false) }
             )
         case .bar:
-            let parts = SurfaceMetrics.parts(snapshot, metrics: settings.floatingMetrics)
+            let readings = SurfaceMetrics.barReadings(snapshot, metrics: settings.floatingMetrics)
             FloatingBarContent(
                 snapshot: snapshot,
-                parts: parts,
+                metrics: settings.floatingMetrics,
                 style: settings.floatingStyle,
                 onToggleDashboard: onToggleDashboard,
                 onOpenDashboard: onOpenDashboard,
@@ -60,14 +60,14 @@ struct FloatingMetricsView: View {
                 onResetPosition: { settings.onResetFloatingPosition?() },
                 onHide: { settings.setFloatingWindowVisible(false) }
             )
-            // 条状窗口宽度由内容决定:数字位数一变(吞吐 9→1234、花费 $1.2→$12.345、
-            // 峰谷/活跃流标签出现消失)就要重新量窗口,否则更长的末位指标会被裁掉。
-            .onChange(of: parts) { _, _ in onNeedsRefit() }
+            // 紧凑条宽度由摘要决定:主/次读数和位数变化、峰谷微标或活跃流出现时重新量窗口。
+            .onChange(of: readings) { _, _ in onNeedsRefit() }
+            .onChange(of: snapshot.peak) { _, _ in onNeedsRefit() }
             .onChange(of: snapshot.activeStreams) { _, _ in onNeedsRefit() }
         }
     }
 
-    /// 右键菜单:在统计卡与条状之间切换(设置页也有同一个选项)。
+    /// 右键菜单:在统计卡与紧凑条之间切换(设置页也有同一个选项)。
     private func toggleStyle() {
         let next: AppSettings.FloatingStyle = settings.floatingStyle == .card ? .bar : .card
         // 菜单还在跟踪时整棵视图树会被替换,旧菜单的锚点跟着消失,macOS 上会留下一个
@@ -204,7 +204,7 @@ final class WindowDrag {
     }
 }
 
-/// 卡片/条状表面的拖动:手势只负责跟踪鼠标,位移交给 `WindowDrag`,
+/// 卡片/紧凑条表面的拖动:手势只负责跟踪鼠标,位移交给 `WindowDrag`,
 /// 不触发系统的贴边分屏/全屏。
 ///
 /// 整个表面只保留这一条手势链路:之前标题区另叠了一层 NSView 拖拽条,

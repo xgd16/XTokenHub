@@ -403,6 +403,7 @@ struct ChannelAndCostDecodingTests {
         #expect(info.granted == 10.5)
         #expect(info.toppedUp == 100)
         #expect(info.isAvailable)
+        #expect(entry.hasQueryResult)
     }
 
     /// 不支持的渠道:balance/error 被省略,但仍带零值 fetched_at(Go time.Time 无 omitempty)。
@@ -415,6 +416,7 @@ struct ChannelAndCostDecodingTests {
         #expect(!entry.supported)
         #expect(!entry.ok)
         #expect(entry.balance == nil)
+        #expect(!entry.hasQueryResult)
     }
 
     @Test func decodesFailedBalance() throws {
@@ -427,6 +429,24 @@ struct ChannelAndCostDecodingTests {
         #expect(!entry.ok)
         #expect(entry.error == "GET /user/balance → HTTP 401")
         #expect(entry.balance == nil)
+        #expect(!entry.hasQueryResult)
+    }
+
+    /// 成功但没有任何余额/额度(如 OpenCode Go 只有 usage):有 usage 才算有结果。
+    @Test func queryResultRequiresBalanceOrUsage() throws {
+        let json = """
+        {"items":[
+          {"channel_id":1,"channel_name":"A","provider":"deepseek","supported":true,"ok":true},
+          {"channel_id":7,"channel_name":"Go","provider":"opencode_go","supported":true,"ok":true,
+           "usage":{"plan":"go","rolling":{"status":"ok","percent":0,"resets_at":""},
+                    "weekly":{"status":"ok","percent":0,"resets_at":""},
+                    "monthly":{"status":"ok","percent":0,"resets_at":""},
+                    "models":[],"fetched_at":""}}
+        ]}
+        """
+        let list = try JSONDecoder().decode(ChannelBalanceList.self, from: Data(json.utf8))
+        #expect(!list.items[0].hasQueryResult)
+        #expect(list.items[1].hasQueryResult)
     }
 
     @Test func decodesBalanceList() throws {

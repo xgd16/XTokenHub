@@ -379,6 +379,12 @@ struct ChannelBalance: Codable, Equatable, Identifiable, Sendable {
 
     /// 是否有可展示的余额或额度。
     var hasQuota: Bool { usage != nil }
+
+    /// 是否真正查到了可展示的结果(查询成功且有余额或额度)。
+    /// 菜单栏渠道卡只展示这些,「查询失败」/不支持的渠道不再占位。
+    var hasQueryResult: Bool {
+        ok && (balance != nil || usage != nil)
+    }
 }
 
 /// GET /api/v1/channels/balances 响应体。

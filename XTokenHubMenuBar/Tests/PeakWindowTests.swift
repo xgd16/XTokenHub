@@ -13,16 +13,24 @@ private func bj(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: In
 private let deepseekWindow = "1-5;09:00-12:00,14:00-18:00"
 
 /// 示例价目行:CNY 高峰 ¥2/¥8、空闲 ¥1/¥4(省 50%),未配置缓存费率。
-private func makePrice() -> ModelPrice {
+private func makePrice(
+    id: Int64 = 1,
+    model: String = "deepseek-flash",
+    peakWindow: String = deepseekWindow,
+    inputCostPerToken: Double = 2 / 1_000_000,
+    outputCostPerToken: Double = 8 / 1_000_000,
+    offPeakInputCostPerToken: Double = 1 / 1_000_000,
+    offPeakOutputCostPerToken: Double = 4 / 1_000_000
+) -> ModelPrice {
     ModelPrice(
-        id: 1,
-        model: "deepseek-flash",
+        id: id,
+        model: model,
         currency: "CNY",
-        inputCostPerToken: 2 / 1_000_000,
-        outputCostPerToken: 8 / 1_000_000,
-        peakWindow: deepseekWindow,
-        offPeakInputCostPerToken: 1 / 1_000_000,
-        offPeakOutputCostPerToken: 4 / 1_000_000
+        inputCostPerToken: inputCostPerToken,
+        outputCostPerToken: outputCostPerToken,
+        peakWindow: peakWindow,
+        offPeakInputCostPerToken: offPeakInputCostPerToken,
+        offPeakOutputCostPerToken: offPeakOutputCostPerToken
     )
 }
 
@@ -249,6 +257,66 @@ struct PeakNotificationTests {
         let text = PeakNotifier.notificationContent(price: makePrice(), switchingTo: .peak, at: bj(2026, 1, 5, 14, 0))
         #expect(text.title == "deepseek-flash 转入高峰价")
         #expect(text.body == "输入 ¥2/M · 输出 ¥8/M")
+    }
+
+    /// 两个模型同一时刻切换且费率一致:合并为一条通知,共用一行费率。
+    @Test func mergedContentSharesRateLineWhenRatesMatch() {
+        let second = makePrice(id: 2, model: "deepseek-v4.1-flash")
+        let text = PeakNotifier.notificationContent(
+            prices: [makePrice(), second],
+            switchingTo: .offPeak,
+            at: bj(2026, 1, 5, 12, 0)
+        )
+        #expect(text.title == "2 个模型转入空闲价")
+        #expect(text.body == "deepseek-flash、deepseek-v4.1-flash\n输入 ¥1/M · 输出 ¥4/M(省 50%)")
+    }
+
+    /// 两个模型费率不同:逐模型列出,避免误读同一份费率。
+    @Test func mergedContentListsEachModelWhenRatesDiffer() {
+        let second = makePrice(
+            id: 2,
+            model: "deepseek-v4.1-flash",
+            inputCostPerToken: 4 / 1_000_000,
+            outputCostPerToken: 16 / 1_000_000,
+            offPeakInputCostPerToken: 2 / 1_000_000,
+            offPeakOutputCostPerToken: 8 / 1_000_000
+        )
+        let text = PeakNotifier.notificationContent(
+            prices: [makePrice(), second],
+            switchingTo: .offPeak,
+            at: bj(2026, 1, 5, 12, 0)
+        )
+        #expect(text.title == "2 个模型转入空闲价")
+        #expect(text.body == "deepseek-flash：输入 ¥1/M · 输出 ¥4/M(省 50%)\ndeepseek-v4.1-flash：输入 ¥2/M · 输出 ¥8/M(省 50%)")
+    }
+
+    /// 同规则的两个模型未来两次切换各合并为一条计划(2 条而非 4 条)。
+    @Test func modelsOnSameScheduleShareOnePlanPerSwitch() {
+        let second = makePrice(id: 2, model: "deepseek-v4.1-flash")
+        let plans = PeakNotifier.planSwitches(
+            prices: [makePrice(), second],
+            calendar: HolidayCalendar(),
+            now: bj(2026, 1, 5, 10, 0)
+        )
+        #expect(plans.count == 2)
+        #expect(plans[0].at == bj(2026, 1, 5, 12, 0))
+        #expect(plans[0].to == .offPeak)
+        #expect(plans[0].prices.map(\.model) == ["deepseek-flash", "deepseek-v4.1-flash"])
+        #expect(plans[1].at == bj(2026, 1, 5, 14, 0))
+        #expect(plans[1].to == .peak)
+        #expect(plans[1].prices.count == 2)
+    }
+
+    /// 规则不同的模型保持各自通知,不误合并。
+    @Test func modelsOnDifferentSchedulesStaySeparate() {
+        let other = makePrice(id: 2, model: "other-model", peakWindow: "1-5;10:00-11:00")
+        let plans = PeakNotifier.planSwitches(
+            prices: [makePrice(), other],
+            calendar: HolidayCalendar(),
+            now: bj(2026, 1, 5, 10, 0)
+        )
+        #expect(plans.count == 4)
+        #expect(plans.allSatisfy { $0.prices.count == 1 })
     }
 }
 

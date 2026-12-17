@@ -65,6 +65,12 @@ final class HubStore {
     var todayTokens: Int64 { summary?.totalTokens ?? 0 }
     var lifetimeTokens: Int64 { lifetime?.totalTokens ?? 0 }
 
+    /// 查询出余额/额度的渠道(菜单栏渠道卡只显示这些,失败/不支持的不占位)。
+    /// 保持 `channels` 原有顺序。
+    var queryableChannels: [Channel] {
+        channels.filter { balances[$0.id]?.hasQueryResult == true }
+    }
+
     // MARK: 内部
 
     private var api: APIClient?

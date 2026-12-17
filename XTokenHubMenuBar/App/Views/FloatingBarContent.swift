@@ -1,13 +1,14 @@
 import AppKit
 import SwiftUI
 
-/// 单行条状浮窗:状态点 + 指标串 + 活跃流 + 展开按钮,高度约 32pt。
+/// 紧凑条状浮窗:状态点 + 最多两个核心读数 + 峰谷/活跃流微标,高度约 30pt。
 ///
-/// 指标沿用浮窗勾选,格式化与菜单栏完全一致(`SurfaceMetrics.parts`),
-/// 只是把同一串数字包成一条贴合菜单栏的胶囊,尽量少占竖向空间。
+/// 不再把选中的所有指标横着排成第二排菜单栏:
+/// Token、花费等高优先级读数优先露出,其余指标放进悬停摘要和完整面板。
+/// 整条表面仍可直接拖动,单击打开/收起完整面板。
 struct FloatingBarContent: View {
     let snapshot: SurfaceMetricSnapshot
-    let parts: [String]
+    let metrics: Set<AppSettings.MenuBarMetric>
     let style: AppSettings.FloatingStyle
     let onToggleDashboard: () -> Void
     let onOpenDashboard: () -> Void
@@ -17,27 +18,58 @@ struct FloatingBarContent: View {
     let onHide: () -> Void
 
     /// 玻璃外的透明留白。
-    static let outerPadding: CGFloat = 4
-    static let cornerRadius: CGFloat = 14
+    static let outerPadding: CGFloat = 3
+    static let cornerRadius: CGFloat = 15
 
     var body: some View {
-        HStack(spacing: 6) {
-            leading
-            Button(action: onToggleDashboard) {
-                Image(systemName: "rectangle.expand.vertical")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .contentShape(.rect)
+        HStack(spacing: 5) {
+            Circle()
+                .fill(snapshot.isOnline ? Color(red: 0.07, green: 0.72, blue: 0.52) : Color(red: 0.82, green: 0.25, blue: 0.22))
+                .frame(width: 6, height: 6)
+
+            HStack(spacing: 6) {
+                readingsView
             }
-            .buttonStyle(.plain)
-            .help("打开 / 收起完整面板")
+                .opacity(snapshot.isOnline ? 1 : 0.55)
+
+            if let peak = SurfaceMetrics.barPeakBadge(snapshot, metrics: metrics),
+               readings.first?.metric != .peakStatus {
+                Text(peak)
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(peak == "峰" ? Color.orange : Color(red: 0.07, green: 0.72, blue: 0.52))
+                    .opacity(snapshot.isOnline ? 1 : 0.55)
+            }
+
+            if snapshot.activeStreams > 0 {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.11))
+                    .frame(width: 0.5, height: 11)
+                HStack(spacing: 2) {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 8.5, weight: .semibold))
+                    Text("\(snapshot.activeStreams)")
+                        .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: true, vertical: false)
+            }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
         .panelSurface(cornerRadius: Self.cornerRadius, variant: .regular)
         .padding(Self.outerPadding)
+        .contentShape(.rect)
         .directWindowDrag()
         .onTapGesture { onToggleDashboard() }
+        .help(SurfaceMetrics.detailedSummary(snapshot, metrics: metrics))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(
+            SurfaceMetrics.detailedSummary(snapshot, metrics: metrics)
+                .replacingOccurrences(of: "\n", with: ",")
+        ))
+        .accessibilityAddTraits(.isButton)
         .contextMenu {
             Button("打开完整面板", systemImage: "rectangle.expand.vertical") { onOpenDashboard() }
             Button(style.switchActionTitle, systemImage: style.switchActionSymbol) { onToggleStyle() }
@@ -48,35 +80,33 @@ struct FloatingBarContent: View {
         }
     }
 
-    /// 状态点 + 指标串:整块走外层 `directWindowDrag`,拖动移动、单击切换面板。
-    private var leading: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(snapshot.isOnline ? Color.green : Color.red)
-                .frame(width: 6, height: 6)
+    private var readings: [FloatingBarReading] {
+        SurfaceMetrics.barReadings(snapshot, metrics: metrics)
+    }
 
-            if parts.isEmpty {
-                Text("未选择指标")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
+    @ViewBuilder
+    private var readingsView: some View {
+        if readings.isEmpty {
+            Text("未选择")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        } else {
+            ForEach(Array(readings.enumerated()), id: \.element.metric) { index, reading in
+                if index > 0 {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.11))
+                        .frame(width: 0.5, height: 11)
+                }
+                Text(reading.value)
+                    .font(.system(
+                        size: index == 0 ? 11.5 : 10.5,
+                        weight: index == 0 ? .semibold : .medium
+                    ).monospacedDigit())
+                    .foregroundStyle(index == 0 ? .primary : .secondary)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
-            } else {
-                Text(parts.joined(separator: " · "))
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .lineLimit(1)
-                    // 条状窗口宽度由内容决定:不加 fixedSize 时,宿主还是旧宽度会把 Text
-                    // 压缩并回报截断后的宽度,窗口就会越量越窄、最后一个指标永远被省略。
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-
-            if snapshot.activeStreams > 0 {
-                Label("\(snapshot.activeStreams)", systemImage: "waveform")
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(.orange)
-                    .lineLimit(1)
             }
         }
-        .padding(.vertical, 1)
     }
 }

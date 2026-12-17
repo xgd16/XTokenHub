@@ -4,6 +4,7 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(AppSettings.self) private var settings
     @Environment(HubStore.self) private var store
+    @State private var showingCodexSettings = false
 
     var body: some View {
         @Bindable var settings = settings
@@ -44,10 +45,15 @@ struct SettingsView: View {
                 Button("立即刷新") {
                     Task { await store.refreshNow() }
                 }
+                Button {
+                    showingCodexSettings = true
+                } label: {
+                    Label("Codex 模型配置…", systemImage: "chevron.left.forwardslash.chevron.right")
+                }
             } header: {
                 Text("Hub 连接 · \(settings.selectedSource.name)")
             } footer: {
-                Text("默认 http://127.0.0.1:9192,支持远程部署地址。")
+                Text("默认 http://127.0.0.1:9192,支持远程部署地址。Codex 模型配置可应用 Web 默认模型，也可在本机添加三方供应商。")
             }
 
             Section {
@@ -73,7 +79,7 @@ struct SettingsView: View {
             } header: {
                 Text("显示位置")
             } footer: {
-                Text("刘海屏顶部菜单栏可用宽度有限:可以把指标挪到悬浮窗、菜单栏只留图标,避免长文本被系统裁掉。两个开关至少保留一个,关掉最后一个时会自动打开另一个。\n\n悬浮窗有两种形态:统计卡(两列)与条状(单行,约 32pt 高),共用同一套浮窗指标;右键浮窗也能快速切换。默认在屏幕右上角、菜单栏下方,可拖动并记住位置。")
+                Text("刘海屏顶部菜单栏可用宽度有限:可以把指标挪到悬浮窗、菜单栏只留图标,避免长文本被系统裁掉。两个开关至少保留一个,关掉最后一个时会自动打开另一个。\n\n悬浮窗有两种形态:统计卡(两列)与紧凑条(约 30pt 高)。紧凑条优先露出 Token、花费两个核心读数,其余按请求、速度、缓存的顺序补位;峰谷与活跃流以微标显示,悬停可看全部勾选指标,点击打开完整面板。右键浮窗也能快速切换。默认在屏幕右上角、菜单栏下方,可拖动并记住位置。")
             }
 
             Section {
@@ -161,6 +167,10 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .frame(width: 440, height: 640)
+        .sheet(isPresented: $showingCodexSettings) {
+            CodexSettingsView()
+                .environment(settings)
+        }
     }
 
     /// 小组件余额渠道的可选项:优先渠道列表;渠道接口还没返回时退回「已查到余额的渠道」。

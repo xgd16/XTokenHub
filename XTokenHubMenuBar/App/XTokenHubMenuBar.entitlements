@@ -10,5 +10,10 @@
 	<!-- 在 127.0.0.1 上暴露只读端点,把当前数据交给桌面小组件 -->
 	<key>com.apple.security.network.server</key>
 	<true/>
+	<!-- 用户通过 NSOpenPanel 授权 ~/.codex 后，保存书签以在后续一键应用中访问 -->
+	<key>com.apple.security.files.user-selected.read-write</key>
+	<true/>
+	<key>com.apple.security.files.bookmarks.app-scope</key>
+	<true/>
 </dict>
 </plist>

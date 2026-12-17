@@ -266,11 +266,11 @@ struct MenuBarContentView: View {
 
     private var channelsCard: some View {
         PanelSection(title: channelsTitle) {
-            if store.channels.isEmpty {
+            if store.queryableChannels.isEmpty {
                 emptyHint
             } else {
                 VStack(spacing: 8) {
-                    ForEach(store.channels) { channel in
+                    ForEach(store.queryableChannels) { channel in
                         ChannelBalanceRow(channel: channel, entry: store.balances[channel.id])
                     }
                 }
@@ -279,9 +279,8 @@ struct MenuBarContentView: View {
     }
 
     private var channelsTitle: String {
-        let enabled = store.channels.filter(\.isEnabled).count
         guard !store.channels.isEmpty else { return "渠道 · 余额" }
-        return "渠道 · 余额 · 启用 \(enabled)/\(store.channels.count)"
+        return "渠道 · 余额 · 可查 \(store.queryableChannels.count)/\(store.channels.count)"
     }
 
     // MARK: - 趋势(带范围切换,对应 Web 实时/小时/7天/30天)

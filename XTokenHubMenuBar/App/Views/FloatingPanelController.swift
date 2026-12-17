@@ -18,7 +18,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
     private var screenObserver: NSObjectProtocol?
     /// 上一次量尺寸时的形态;切换形态后 SwiftUI 的布局要跨轮次才落地,需要多量一次。
     private var lastFittedStyle: AppSettings.FloatingStyle?
-    /// 条状内容宽度变化后的重新量尺寸任务(80ms 去抖,吞吐 2Hz 更新时不至于每帧都量)。
+    /// 紧凑条宽度变化后的重新量尺寸任务(80ms 去抖,吞吐 2Hz 更新时不至于每帧都量)。
     private var refitWorkItem: DispatchWorkItem?
 
     /// AppKit 的窗口位置记忆键(实际 defaults 键为 `NSWindow Frame <name>`)。
@@ -114,14 +114,14 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
     private func fittingSize() -> NSSize {
         let size = FloatingSizing.fittingSize(of: hostingView)
         if size.width >= 1, size.height >= 1 {
-            // 上限兜底:异常布局值不应把窗口撑到屏幕外;条状高度约 32pt,下限放到 24。
+            // 上限兜底:异常布局值不应把窗口撑到屏幕外;紧凑条高度约 30pt,下限放到 24。
             return NSSize(
                 width: min(max(size.width, 80), 560),
                 height: min(max(size.height, 24), 600)
             )
         }
         return settings.floatingStyle == .bar
-            ? NSSize(width: 260, height: 40)
+            ? NSSize(width: 160, height: 34)
             : NSSize(
                 width: FloatingCardContent.contentWidth + FloatingCardContent.outerPadding * 2,
                 height: 120
@@ -173,7 +173,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
                 self.clampToVisibleScreen()
             }
             // 形态切换是整棵视图树替换(SwiftUI 的布局可能跨两轮),再兜底量一次,
-            // 不然窗口会停在旧形态的尺寸上:条状变统计卡时高度不够,内容会被裁掉。
+            // 不然窗口会停在旧形态的尺寸上:紧凑条变统计卡时高度不够,内容会被裁掉。
             if styleChanged {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
                     guard let self else { return }
@@ -187,7 +187,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    /// 条状内容(数字位数/活跃流标签)变化后重新量窗口宽度。
+    /// 紧凑条内容(读数位数/峰谷/活跃流)变化后重新量窗口宽度。
     ///
     /// 窗口宽度只在设置变化时量一次是不够的:吞吐每 2 秒推一次,`9/s → 1234/s`、
     /// 花费 `$1.2 → $12.345` 都会让文本变长,停在旧宽度上就会把末位指标裁掉。
@@ -370,14 +370,14 @@ private final class DashboardPanel: NSPanel {
     }
 }
 
-/// 浮窗尺寸测量:条状宽度由内容决定。若直接按当前(可能还是卡片的)窄宽度量,
+/// 浮窗尺寸测量:紧凑条宽度由内容决定。若直接按当前(可能还是卡片的)窄宽度量,
 /// SwiftUI 会把单行文本压缩并回报截断后的宽度,窗口就永远长不大;
 /// 先放宽到探测宽度再取 `fittingSize`,固定宽度的统计卡不受影响。
 enum FloatingSizing {
     /// 量内容的理想尺寸。
     ///
     /// 探测期间会把宿主放宽到 `probeWidth`,否则宿主还停在旧窗口(可能只有卡片宽度)时,
-    /// 单行文本会被压缩并回报截断宽度,条状窗口就会越量越窄。量完**必须还原原始尺寸**:
+    /// 单行文本会被压缩并回报截断宽度,紧凑条窗口就会越量越窄。量完**必须还原原始尺寸**:
     /// 这个宿主就是窗口的 contentView,留在探测宽度上会让 SwiftUI 把固定宽度的内容
     /// 水平居中到 1200pt 的中间,窗口只截到左侧空白(看起来什么都没有)。
     static func fittingSize(of view: NSView, probeWidth: CGFloat = 1200) -> NSSize {

@@ -38,7 +38,7 @@ final class AppSettings {
         }
     }
 
-    /// 浮窗形态:两列统计卡 / 单行条状。两者共用 `floatingMetrics` 勾选。
+    /// 浮窗形态:两列统计卡 / 紧凑条。两者共用 `floatingMetrics` 勾选。
     enum FloatingStyle: String, CaseIterable, Identifiable {
         case card
         case bar
@@ -48,7 +48,7 @@ final class AppSettings {
         var label: String {
             switch self {
             case .card: "统计卡"
-            case .bar: "条状"
+            case .bar: "紧凑条"
             }
         }
 
@@ -62,7 +62,7 @@ final class AppSettings {
         /// 右键菜单里的切换项(切到另一种形态)。
         var switchActionTitle: String {
             switch self {
-            case .card: "切换为条状浮窗"
+            case .card: "切换为紧凑条浮窗"
             case .bar: "切换为统计卡"
             }
         }
@@ -110,7 +110,7 @@ final class AppSettings {
     }
 
     /// 悬浮窗显示的指标组合(与菜单栏**各选各的**;固定显示状态图标,`.icon` 不参与)。
-    /// 统计卡与条状共用这一套勾选。
+    /// 统计卡显示全部勾选;紧凑条取其中优先级最高的两项,其余进入悬停摘要。
     var floatingMetrics: Set<MenuBarMetric> {
         didSet {
             guard oldValue != floatingMetrics else { return }
@@ -119,7 +119,7 @@ final class AppSettings {
         }
     }
 
-    /// 悬浮窗形态:统计卡 / 条状。切换后由控制器保持左上角重算尺寸。
+    /// 悬浮窗形态:统计卡 / 紧凑条。切换后由控制器保持左上角重算尺寸。
     var floatingStyle: FloatingStyle {
         didSet {
             guard oldValue != floatingStyle else { return }
