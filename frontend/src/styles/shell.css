@@ -5,21 +5,35 @@
 /* —— 控制台根容器 —— */
 .console-root {
   height: 100vh;
+  height: 100dvh;
+  min-height: 0;
+  overflow: hidden;
   background: transparent;
   position: relative;
   z-index: 1;
 }
 
-/* 移动端根容器铺满视口（不用 100vh，避免移动浏览器地址栏抖动） */
+/* 移动端根容器改为纵向 flex，顶栏固定占位、内容区吃满剩余高度 */
 @media (max-width: 767px) {
   .console-root {
-    height: auto;
-    min-height: 100dvh;
+    display: flex;
+    flex-direction: column;
   }
 }
 
 .console-sider {
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
   border-right: 1px solid var(--border-faint);
+}
+
+.console-main {
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: transparent;
 }
 
 /* ============ 导航轨 ============ */
@@ -103,7 +117,11 @@
   overflow-y: auto;
   overflow-x: hidden;
   padding: 4px 8px 12px;
-  scrollbar-width: thin;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+.rail-nav::-webkit-scrollbar {
+  display: none;
 }
 
 .rail-group-head {
@@ -421,10 +439,10 @@
 
 /* ============ 顶栏 ============ */
 .bar {
-  position: sticky;
-  top: 0;
+  position: relative;
   z-index: 12;
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   gap: 14px;
   height: 56px;
@@ -655,6 +673,13 @@
 
 /* ============ 内容区 ============ */
 .console-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  -webkit-overflow-scrolling: touch;
   padding: 22px 24px 32px;
 }
 .console-content-mobile {

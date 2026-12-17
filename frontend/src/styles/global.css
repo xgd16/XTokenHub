@@ -67,12 +67,24 @@ body,
   margin: 0;
 }
 
+/* 控制台外壳占满视口；滚动只发生在主内容区，避免 body 与内容容器双滚动。 */
+html,
+body {
+  overflow: hidden;
+}
+
 body {
   background: var(--bg-void);
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: 14px;
   -webkit-font-smoothing: antialiased;
+}
+
+@media (pointer: fine) {
+  html {
+    overscroll-behavior: none;
+  }
 }
 
 /* 全局网格纹理 + 顶部辉光 */

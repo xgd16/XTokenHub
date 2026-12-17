@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useMemo, useState } from 'react'
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { Drawer, Layout, Spin } from 'antd'
 import { MenuOutlined } from '@ant-design/icons'
@@ -113,6 +113,7 @@ function TopBar({
 export default function ConsoleLayout() {
   const navigate = useNavigate()
   const location = useLocation()
+  const contentRef = useRef<HTMLElement>(null)
   const [collapsed, setCollapsed] = useState(false)
   const [navOpen, setNavOpen] = useState(false)
   const [jumpOpen, setJumpOpen] = useState(false)
@@ -126,6 +127,14 @@ export default function ConsoleLayout() {
   // 每次导航刷新一次命名空间清单（其他 agent / MCP 侧写入后，侧边栏计数不至长期陈旧）
   useEffect(() => {
     void refreshMemoryNamespaces()
+  }, [location.pathname])
+
+  // 主内容区是独立滚动容器：路由切换时回到顶部，避免沿用上一页滚动位置。
+  useEffect(() => {
+    if (contentRef.current) {
+      contentRef.current.scrollTop = 0
+      contentRef.current.scrollLeft = 0
+    }
   }, [location.pathname])
 
   // ⌘K / Ctrl K 唤起快速跳转
@@ -174,7 +183,7 @@ export default function ConsoleLayout() {
           />
         </Header>
 
-        <Content className="console-content console-content-mobile">
+        <Content ref={contentRef} className="console-content console-content-mobile">
           <PageTransition />
         </Content>
 
@@ -215,7 +224,6 @@ export default function ConsoleLayout() {
         trigger={null}
         onCollapse={setCollapsed}
         className="console-sider"
-        style={{ background: 'transparent', height: '100vh', overflow: 'hidden' }}
       >
         <RailShell collapsed={collapsed}>
           <NavRail
@@ -228,14 +236,14 @@ export default function ConsoleLayout() {
         </RailShell>
       </Sider>
 
-      <Layout style={{ background: 'transparent', height: '100vh', overflowY: 'auto' }}>
+      <Layout className="console-main">
         <TopBar
           code={place.code}
           title={place.title}
           trail={place.trail}
           onOpenJump={() => setJumpOpen(true)}
         />
-        <Content className="console-content">
+        <Content ref={contentRef} className="console-content">
           <PageTransition />
         </Content>
       </Layout>
