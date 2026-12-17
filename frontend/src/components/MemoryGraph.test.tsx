@@ -1,34 +1,15 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { Core } from 'cytoscape'
-import MemoryGraph, { buildStyle, namespaceColor, prepareGraph } from './MemoryGraph'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { describe, expect, it, vi } from 'vitest'
+import MemoryGraph, {
+  NODE_HEIGHT,
+  NODE_WIDTH,
+  layoutGraph,
+  namespaceColor,
+  prepareGraph,
+  wrapTitle,
+} from './MemoryGraph'
 import type { MemoryGraph as GraphData } from '../api/memory'
 import { chartPalette } from '../theme'
-
-beforeEach(() => {
-  // 组件与 antd 都用 ResizeObserver（jsdom 没有）。桩要实现全 unobserve，
-  // 否则 @rc-component/resize-observer 在卸载时会报错。
-  vi.stubGlobal('ResizeObserver', class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  })
-})
-
-/**
- * 拿回组件内部建的 cytoscape 实例。
- * cytoscape 3.x 不支持 `cytoscape(domEl)` 取回实例（那是当年 jQuery 插件的能力），
- * 实例固定挂在容器的 `_cyreg.cy` 上。测试只读这个字段，不改生产代码接口。
- */
-const cyOf = (host: HTMLElement): Core =>
-  (host as unknown as { _cyreg?: { cy?: Core } })._cyreg?.cy as Core
-
-/** 等动态 import 的 promise 落地并让 React 提交。 */
-async function flush(): Promise<void> {
-  await act(async () => {
-    await new Promise((r) => setTimeout(r, 0))
-  })
-}
 
 const node = (id: number, over: Partial<GraphData['nodes'][number]> = {}): GraphData['nodes'][number] => ({
   id,
@@ -45,23 +26,15 @@ const node = (id: number, over: Partial<GraphData['nodes'][number]> = {}): Graph
 
 const graph: GraphData = {
   nodes: [
-    node(1, { title: '支付回调幂等', pinned: true, degree: 1 }),
-    node(2, { title: '数据库连接池', namespace: '配置', degree: 1 }),
+    node(1, { title: '支付回调幂等', pinned: true }),
+    node(2, { title: '数据库连接池', namespace: '配置' }),
   ],
   edges: [{ id: 10, from_id: 1, to_id: 2, relation: 'related', note: '' }],
   truncated: false,
 }
 
-/** 渲染组件、等 cytoscape 就绪，返回它的 core 实例。 */
-async function mountCy(
-  props: Partial<Parameters<typeof MemoryGraph>[0]> = {},
-): Promise<{ cy: Core; container: HTMLElement }> {
-  const { container } = render(<MemoryGraph graph={graph} height={400} {...props} />)
-  const host = container.querySelector<HTMLElement>('.mg-host')!
-  await flush()
-  await waitFor(() => expect(host.querySelector('canvas')).not.toBeNull())
-  return { cy: cyOf(host), container }
-}
+const nodeEl = (container: HTMLElement, id: number): SVGGElement =>
+  container.querySelector<SVGGElement>(`.mg-node[data-node-id="${id}"]`)!
 
 describe('namespaceColor', () => {
   it('同名稳定取色', () => {
@@ -75,42 +48,53 @@ describe('namespaceColor', () => {
 })
 
 describe('prepareGraph', () => {
-  it('把节点转成 cytoscape 元素并带上业务主键', () => {
+  it('把节点与有效关系转成可渲染数据', () => {
     const prep = prepareGraph(graph)
-    const nodes = prep.elements.filter((e) => e.group === 'nodes')
-    expect(nodes).toHaveLength(2)
-    expect(nodes[0].data).toMatchObject({ id: 'n1', key: 1, title: '支付回调幂等', pinned: true, orphan: false })
+    expect(prep.nodes).toHaveLength(2)
+    expect(prep.nodes[0]).toMatchObject({
+      id: 1,
+      title: '支付回调幂等',
+      pinned: true,
+      degree: 1,
+      orphan: false,
+    })
+    expect(prep.edges).toHaveLength(1)
+    expect(prep.edges[0]).toMatchObject({ id: 10, from_id: 1, to_id: 2, relation: 'related' })
   })
 
-  it('边引用不存在的节点时被丢弃（否则 cytoscape 抛错）', () => {
+  it('边引用不存在的节点时被丢弃', () => {
     const prep = prepareGraph({
       ...graph,
       edges: [...graph.edges, { id: 11, from_id: 1, to_id: 999, relation: 'related', note: '' }],
     })
-    expect(prep.elements.filter((e) => e.group === 'edges')).toHaveLength(1)
+    expect(prep.edges).toHaveLength(1)
   })
 
-  it('命名空间取色只取决于名字集合，与出现顺序/数量无关', () => {
+  it('命名空间取色只取决于名字，与出现顺序/数量无关', () => {
     const a = prepareGraph({ ...graph, nodes: [node(1, { namespace: '乙' }), node(2, { namespace: '甲' })] })
     const b = prepareGraph({
       ...graph,
       nodes: [node(1, { namespace: '甲' }), node(2, { namespace: '乙' }), node(3, { namespace: '乙' })],
     })
     expect(new Set(a.namespaces.map((n) => n.color)).size).toBe(2)
-    expect(b.namespaces.find((n) => n.name === '甲')!.color).toBe(a.namespaces.find((n) => n.name === '甲')!.color)
+    expect(b.namespaces.find((n) => n.name === '甲')!.color)
+      .toBe(a.namespaces.find((n) => n.name === '甲')!.color)
   })
 
-  it('权重归一化到 0~100，孤立标记取自后端给的 degree', () => {
+  it('权重归一化到 0~100，孤立状态按当前可见关系计算', () => {
     const prep = prepareGraph({
-      ...graph,
-      nodes: [node(1, { importance: 5 }), node(2, { importance: 1, degree: 0 }), node(3, { importance: 3 })],
-      edges: [],
+      nodes: [
+        node(1, { importance: 5 }),
+        node(2, { importance: 1 }),
+        node(3, { importance: 3 }),
+      ],
+      edges: [{ id: 10, from_id: 1, to_id: 2, relation: 'related', note: '' }],
+      truncated: false,
     })
-    const nodes = prep.elements.filter((e) => e.group === 'nodes')
-    const weights = nodes.map((e) => e.data!.weight as number)
+    const weights = prep.nodes.map((n) => n.weight)
     expect(Math.min(...weights)).toBe(0)
     expect(Math.max(...weights)).toBe(100)
-    expect(nodes.find((e) => e.data!.key === 2)!.data!.orphan).toBe(true)
+    expect(prep.nodes.find((n) => n.id === 3)!.orphan).toBe(true)
     expect(prep.orphanCount).toBe(1)
   })
 
@@ -130,193 +114,234 @@ describe('prepareGraph', () => {
   })
 })
 
-describe('buildStyle', () => {
-  const pal = chartPalette('dark')
-  type Block = ReturnType<typeof buildStyle>[number]
-  /** StylesheetJsonBlock 是 union，测试只关心带 style 的那种。 */
-  const pick = (style: ReturnType<typeof buildStyle>, sel: string) =>
-    style.find((r) => r.selector === sel) as Extract<Block, { style: unknown }> | undefined
-
-  it('按命名空间索引给节点上色', () => {
-    const style = buildStyle(pal, ['#111111', '#222222'])
-    expect(pick(style, 'node[nsIdx = "0"]')).toMatchObject({ style: { 'background-color': '#111111' } })
-    expect(pick(style, 'node[nsIdx = "1"]')).toMatchObject({ style: { 'background-color': '#222222' } })
+describe('layoutGraph', () => {
+  it('大图横向铺开工作区，而不是缩成中间一小团', () => {
+    const nodes = Array.from({ length: 30 }, (_, i) => node(i + 1, { importance: (i % 5) + 1 }))
+    const edges = nodes.slice(1).map<GraphData['edges'][number]>((n, i) => ({
+      id: i + 100,
+      from_id: i + 1,
+      to_id: n.id,
+      relation: i % 4 === 0 ? 'derived_from' : 'related',
+      note: '',
+    }))
+    const layout = layoutGraph(
+      prepareGraph({ nodes, edges, truncated: false }),
+      1320,
+      700,
+    )
+    const points = Object.values(layout.positions)
+    const xs = points.map((p) => p.x)
+    const ys = points.map((p) => p.y)
+    expect(Math.max(...xs) - Math.min(...xs)).toBeGreaterThan(760)
+    expect(Math.max(...ys) - Math.min(...ys)).toBeGreaterThan(360)
   })
 
-  it('关系样式区分虚实与箭头方向', () => {
-    const style = buildStyle(pal, [])
-    expect(pick(style, 'edge[rel = "related"]')!.style).toMatchObject({
-      'line-style': 'solid', 'target-arrow-shape': 'none',
+  it('卡片矩形互相避让，标题不会被相邻节点盖住', () => {
+    const nodes = Array.from({ length: 24 }, (_, i) => node(i + 1, {
+      title: `较长的记忆标题 ${i + 1}`,
+      importance: (i % 5) + 1,
+    }))
+    const edges = nodes.slice(1).map((n, i) => ({
+      id: i + 200,
+      from_id: i + 1,
+      to_id: n.id,
+      relation: 'related' as const,
+      note: '',
+    }))
+    const layout = layoutGraph(prepareGraph({ nodes, edges, truncated: false }), 1400, 820)
+    const points = Object.values(layout.positions)
+    for (let i = 0; i < points.length; i += 1) {
+      for (let j = i + 1; j < points.length; j += 1) {
+        const dx = Math.abs(points[i].x - points[j].x)
+        const dy = Math.abs(points[i].y - points[j].y)
+        expect(dx >= NODE_WIDTH || dy >= NODE_HEIGHT).toBe(true)
+      }
+    }
+  })
+
+  it('孤立节点单列在主图下方', () => {
+    const prep = prepareGraph({
+      nodes: [node(1), node(2), node(3, { degree: 0 }), node(4, { degree: 0 })],
+      edges: [{ id: 10, from_id: 1, to_id: 2, relation: 'related', note: '' }],
+      truncated: false,
     })
-    expect(pick(style, 'edge[rel = "supersedes"]')!.style).toMatchObject({
-      'line-style': 'dashed', 'target-arrow-shape': 'triangle',
-    })
+    const layout = layoutGraph(prep, 1000, 520)
+    const linkedBottom = Math.max(layout.positions[1].y, layout.positions[2].y)
+    expect(layout.positions[3].y).toBeGreaterThan(linkedBottom)
+    expect(layout.positions[4].y).toBeGreaterThan(linkedBottom)
+    expect(layout.orphanRegion).toMatchObject({ count: 2 })
   })
 
-  it('关系配色取自色板（深浅主题都能区分）', () => {
-    const style = buildStyle(pal, [])
-    expect(pick(style, 'edge[rel = "conflicts"]')!.style).toMatchObject({ 'line-color': pal.coral })
-    expect(pick(style, 'edge[rel = "derived_from"]')!.style).toMatchObject({ 'line-color': pal.violet })
-    expect(pick(style, 'edge[rel = "supersedes"]')!.style).toMatchObject({ 'line-color': pal.amber })
+  it('相同数据与种子布局稳定', () => {
+    const prep = prepareGraph(graph)
+    const a = layoutGraph(prep, 1200, 640, 3)
+    const b = layoutGraph(prep, 1200, 640, 3)
+    expect(a.positions).toEqual(b.positions)
+  })
+})
+
+describe('wrapTitle', () => {
+  it('长标题最多两行，超出后省略', () => {
+    const lines = wrapTitle('这是一个非常非常长的记忆标题需要被安全截断显示并且继续补上更多文字')
+    expect(lines).toHaveLength(2)
+    expect(lines.join('')).toContain('…')
   })
 
-  it('置顶/选中/悬停用描边区分，不改半径', () => {
-    const style = buildStyle(pal, [])
-    expect(pick(style, 'node.pinned')!.style).toMatchObject({ 'border-color': pal.amber })
-    expect(pick(style, 'node.selected')!.style).toMatchObject({ 'border-color': pal.accent })
-    expect(pick(style, 'node.pinned')!.style).not.toHaveProperty('width')
+  it('短标题保持一行', () => {
+    expect(wrapTitle('支付回调幂等')).toEqual(['支付回调幂等'])
+  })
+
+  it('英文单词优先整词换到下一行，不被硬拆开', () => {
+    expect(wrapTitle('记忆正文约定：一律用 Markdown 记录并可渲染')).toEqual([
+      '记忆正文约定：一律用',
+      'Markdown 记录并可渲染',
+    ])
   })
 })
 
 describe('MemoryGraph', () => {
-  it('把节点与边灌进 cytoscape', async () => {
-    const { cy } = await mountCy()
-    expect(cy.nodes().length).toBe(2)
-    expect(cy.edges().length).toBe(1)
-    expect(cy.getElementById('n1').data('title')).toBe('支付回调幂等')
-    expect(cy.getElementById('e10').data('rel')).toBe('related')
-  })
-
-  it('点击节点触发 onSelect，且回传业务主键而非 DOM id', async () => {
-    const onSelect = vi.fn()
-    const { cy } = await mountCy({ onSelect })
-    act(() => {
-      cy.getElementById('n2').emit('tap')
-    })
-    expect(onSelect).toHaveBeenCalledWith(2)
-  })
-
-  it('选中态同步到图上（只保留一个 selected）', async () => {
-    const { rerender, container } = render(<MemoryGraph graph={graph} height={400} selectedId={null} />)
-    const host = container.querySelector<HTMLElement>('.mg-host')!
-    await flush()
-    await waitFor(() => expect(host.querySelector('canvas')).not.toBeNull())
-    const cy = cyOf(host)
-    await act(async () => {
-      rerender(<MemoryGraph graph={graph} height={400} selectedId={1} />)
-    })
-    await waitFor(() => expect(cy.nodes('.selected').length).toBe(1))
-    expect(cy.getElementById('n1').hasClass('selected')).toBe(true)
-    await act(async () => {
-      rerender(<MemoryGraph graph={graph} height={400} selectedId={2} />)
-    })
-    await waitFor(() => expect(cy.nodes('.selected').length).toBe(1))
-    expect(cy.getElementById('n2').hasClass('selected')).toBe(true)
-  })
-
-  it('图数据变化时增量更新：删掉的节点消失、新的节点进来', async () => {
-    const { container, rerender } = render(<MemoryGraph graph={graph} height={400} />)
-    const host = container.querySelector<HTMLElement>('.mg-host')!
-    await flush()
-    await waitFor(() => expect(host.querySelector('canvas')).not.toBeNull())
-    const cy = cyOf(host)
-
-    await act(async () => {
-      rerender(
-        <MemoryGraph
-          graph={{ nodes: [graph.nodes[0], node(3, { title: '新增记忆' })], edges: [], truncated: false }}
-          height={400}
-        />,
-      )
-    })
-
-    await waitFor(() => expect(cy.nodes().length).toBe(2))
-    expect(cy.getElementById('n2').empty()).toBe(true)
-    expect(cy.getElementById('n3').data('title')).toBe('新增记忆')
-    expect(cy.edges().length).toBe(0)
-  })
-
-  it('只改关系（节点集合不变）时不重排，保留用户已有的坐标', async () => {
-    const { container, rerender } = render(<MemoryGraph graph={graph} height={400} />)
-    const host = container.querySelector<HTMLElement>('.mg-host')!
-    await flush()
-    await waitFor(() => expect(host.querySelector('canvas')).not.toBeNull())
-    const cy = cyOf(host)
-    cy.getElementById('n1').position({ x: 111, y: 222 })
-    cy.getElementById('n2').position({ x: -77, y: 55 })
-
-    await act(async () => {
-      rerender(
-        <MemoryGraph
-          graph={{ ...graph, edges: [{ id: 10, from_id: 1, to_id: 2, relation: 'conflicts', note: '' }] }}
-          height={400}
-        />,
-      )
-    })
-
-    await waitFor(() => expect(cy.getElementById('e10').data('rel')).toBe('conflicts'))
-    expect(cy.getElementById('n1').position()).toEqual({ x: 111, y: 222 })
-    expect(cy.getElementById('n2').position()).toEqual({ x: -77, y: 55 })
-  })
-
-  it('图例渲染命名空间与关系类型', async () => {
-    await mountCy()
-    expect(screen.getByRole('button', { name: /支付\(1\)/ })).toBeTruthy()
-    expect(screen.getByRole('button', { name: /配置\(1\)/ })).toBeTruthy()
-    expect(screen.getByText('相关(1)')).toBeTruthy()
+  it('渲染清晰卡片节点、连线和统计', () => {
+    const { container } = render(<MemoryGraph graph={graph} height={400} />)
+    expect(container.querySelectorAll('.mg-node')).toHaveLength(2)
+    expect(container.querySelectorAll('.mg-edge')).toHaveLength(1)
+    expect(screen.getByText('支付回调幂等')).toBeTruthy()
+    expect(screen.getByText('数据库连接池')).toBeTruthy()
     expect(screen.getByText(/2 节点 \/ 1 关系/)).toBeTruthy()
   })
 
-  it('图例点击可切换命名空间聚焦', async () => {
-    await mountCy()
-    const btn = screen.getByRole('button', { name: /支付\(1\)/ })
-    expect(btn.getAttribute('aria-pressed')).toBe('false')
-    await act(async () => {
-      fireEvent.click(btn)
-    })
-    await waitFor(() => expect(btn.getAttribute('aria-pressed')).toBe('true'))
-    await act(async () => {
-      fireEvent.click(btn)
-    })
-    await waitFor(() => expect(btn.getAttribute('aria-pressed')).toBe('false'))
+  it('点击节点与键盘回车都把业务主键交给详情回调', () => {
+    const onSelect = vi.fn()
+    render(<MemoryGraph graph={graph} onSelect={onSelect} height={400} />)
+    const target = screen.getByRole('button', { name: /支付回调幂等/ })
+    fireEvent.click(target)
+    fireEvent.keyDown(target, { key: 'Enter' })
+    expect(onSelect).toHaveBeenNthCalledWith(1, 1)
+    expect(onSelect).toHaveBeenNthCalledWith(2, 1)
   })
 
-  it('图例聚焦会把其它命名空间淡出', async () => {
-    const { cy } = await mountCy()
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /支付\(1\)/ }))
-    })
-    await waitFor(() => expect(cy.getElementById('n2').hasClass('faded')).toBe(true))
-    expect(cy.getElementById('n1').hasClass('faded')).toBe(false)
+  it('选中态同步到卡片（只保留一个 selected）', () => {
+    const { container, rerender } = render(<MemoryGraph graph={graph} height={400} selectedId={null} />)
+    rerender(<MemoryGraph graph={graph} height={400} selectedId={1} />)
+    expect(container.querySelectorAll('.mg-node.is-selected')).toHaveLength(1)
+    expect(nodeEl(container, 1).classList.contains('is-selected')).toBe(true)
+    expect(nodeEl(container, 1).getAttribute('aria-pressed')).toBe('true')
+
+    rerender(<MemoryGraph graph={graph} height={400} selectedId={2} />)
+    expect(container.querySelectorAll('.mg-node.is-selected')).toHaveLength(1)
+    expect(nodeEl(container, 2).classList.contains('is-selected')).toBe(true)
   })
 
-  it('悬停只点亮邻接，移出后高亮与淡出都清干净（不能卡在淡出态）', async () => {
-    // 三节点：n1—n2 相连，n3 无关，悬停 n2 时 n3 必须淡出
-    const { cy } = await mountCy({
-      graph: {
-        nodes: [...graph.nodes, node(3, { title: '无关记忆', degree: 0 })],
-        edges: graph.edges,
-        truncated: false,
-      },
-    })
-    const n2 = cy.getElementById('n2')
-    act(() => {
-      n2.emit('mouseover')
-    })
-    await waitFor(() => expect(cy.getElementById('n3').hasClass('faded')).toBe(true))
-    expect(cy.getElementById('n1').hasClass('faded')).toBe(false)
-    expect(cy.getElementById('e10').hasClass('highlighted')).toBe(true)
-
-    // 移出后 setHover(null) 是异步的，但高亮必须立刻跟着清掉
-    act(() => {
-      n2.emit('mouseout')
-    })
-    await waitFor(() => expect(cy.elements('.faded').length).toBe(0))
-    expect(cy.elements('.highlighted').length).toBe(0)
+  it('图数据变化时移除旧节点并加入新节点', () => {
+    const { container, rerender } = render(<MemoryGraph graph={graph} height={400} />)
+    rerender(
+      <MemoryGraph
+        graph={{ nodes: [graph.nodes[0], node(3, { title: '新增记忆' })], edges: [], truncated: false }}
+        height={400}
+      />,
+    )
+    expect(container.querySelector('.mg-node[data-node-id="2"]')).toBeNull()
+    expect(container.querySelector('.mg-node[data-node-id="3"]')).not.toBeNull()
+    expect(container.querySelectorAll('.mg-edge')).toHaveLength(0)
   })
 
-  it('关系图例按语义着色并区分箭头/虚线', async () => {
+  it('只改关系类型时不重排，保留节点已有坐标', () => {
+    const { container, rerender } = render(<MemoryGraph graph={graph} height={400} />)
+    const before1 = nodeEl(container, 1).getAttribute('transform')
+    const before2 = nodeEl(container, 2).getAttribute('transform')
+    rerender(
+      <MemoryGraph
+        graph={{ ...graph, edges: [{ id: 10, from_id: 1, to_id: 2, relation: 'conflicts', note: '' }] }}
+        height={400}
+      />,
+    )
+    expect(nodeEl(container, 1).getAttribute('transform')).toBe(before1)
+    expect(nodeEl(container, 2).getAttribute('transform')).toBe(before2)
+    expect(container.querySelector('.mg-edge')!.getAttribute('data-rel')).toBe('conflicts')
+  })
+
+  it('拖拽节点只更新坐标，不会误触详情回调', () => {
+    const onSelect = vi.fn()
+    const { container } = render(<MemoryGraph graph={graph} onSelect={onSelect} height={400} />)
+    const svg = container.querySelector<SVGSVGElement>('.mg-canvas')!
+    const target = nodeEl(container, 1)
+    const before = target.getAttribute('transform')
+    fireEvent.pointerDown(target, { button: 0, clientX: 100, clientY: 100, pointerId: 1 })
+    fireEvent.pointerMove(svg, { clientX: 150, clientY: 132, pointerId: 1 })
+    fireEvent.pointerUp(svg, { clientX: 150, clientY: 132, pointerId: 1 })
+    fireEvent.click(target)
+    expect(target.getAttribute('transform')).not.toBe(before)
+    expect(onSelect).not.toHaveBeenCalled()
+  })
+
+  it('拖拽空白画布可平移视图', () => {
+    const { container } = render(<MemoryGraph graph={graph} height={400} />)
+    const svg = container.querySelector<SVGSVGElement>('.mg-canvas')!
+    const viewport = svg.querySelector('svg > g, :scope > g')!
+    const before = viewport.getAttribute('transform')
+    fireEvent.pointerDown(svg, { button: 0, clientX: 20, clientY: 20, pointerId: 2 })
+    fireEvent.pointerMove(svg, { clientX: 70, clientY: 52, pointerId: 2 })
+    fireEvent.pointerUp(svg, { clientX: 70, clientY: 52, pointerId: 2 })
+    expect(viewport.getAttribute('transform')).not.toBe(before)
+  })
+
+  it('命名空间筛选按钮可聚焦并淡出其余节点', () => {
+    const { container } = render(<MemoryGraph graph={graph} height={400} />)
+    const pay = screen.getByRole('button', { name: /支付\(1\)/ })
+    expect(pay.getAttribute('aria-pressed')).toBe('false')
+    fireEvent.click(pay)
+    expect(pay.getAttribute('aria-pressed')).toBe('true')
+    expect(nodeEl(container, 1).classList.contains('is-dim')).toBe(false)
+    expect(nodeEl(container, 2).classList.contains('is-dim')).toBe(true)
+
+    fireEvent.click(pay)
+    expect(nodeEl(container, 2).classList.contains('is-dim')).toBe(false)
+  })
+
+  it('悬停节点只点亮邻接并显示完整悬浮详情，移出后恢复', async () => {
+    const { container } = render(
+      <MemoryGraph
+        graph={{
+          nodes: [...graph.nodes, node(3, { title: '无关记忆', degree: 0 })],
+          edges: graph.edges,
+          truncated: false,
+        }}
+        height={400}
+      />,
+    )
+    fireEvent.mouseEnter(nodeEl(container, 2))
+    expect(nodeEl(container, 3).classList.contains('is-dim')).toBe(true)
+    expect(container.querySelector('.mg-edge')!.classList.contains('is-highlighted')).toBe(true)
+    const popover = container.querySelector<HTMLElement>('.mg-popover')!
+    expect(within(popover).getByText('数据库连接池')).toBeTruthy()
+    expect(within(popover).getByText('支付回调幂等')).toBeTruthy()
+
+    fireEvent.mouseLeave(nodeEl(container, 2))
+    await waitFor(() => {
+      expect(nodeEl(container, 3).classList.contains('is-dim')).toBe(false)
+    }, { timeout: 600 })
+    expect(container.querySelector('.mg-edge')!.classList.contains('is-dim')).toBe(false)
+  })
+
+  it('悬停连线时显示关系名称', () => {
+    const { container } = render(<MemoryGraph graph={graph} height={400} />)
+    fireEvent.mouseEnter(container.querySelector('.mg-edge-hit')!)
+    expect(screen.getByText('相关')).toBeTruthy()
+  })
+
+  it('关系图例按语义着色，并区分箭头和虚线', () => {
     const pal = chartPalette('dark')
-    const { container } = await mountCy({
-      graph: {
-        ...graph,
-        edges: [
-          { id: 10, from_id: 1, to_id: 2, relation: 'supersedes', note: '' },
-          { id: 11, from_id: 1, to_id: 2, relation: 'conflicts', note: '' },
-        ],
-      },
-    })
-    // 只看关系图例自己的 svg，别把 antd 图标的 path 算进来
+    const { container } = render(
+      <MemoryGraph
+        graph={{
+          ...graph,
+          edges: [
+            { id: 10, from_id: 1, to_id: 2, relation: 'supersedes', note: '' },
+            { id: 11, from_id: 1, to_id: 2, relation: 'conflicts', note: '' },
+          ],
+        }}
+        height={400}
+      />,
+    )
     const svgs = Array.from(container.querySelectorAll('.mg-rel-legend svg'))
     expect(svgs.map((s) => s.querySelector('line')!.getAttribute('stroke-dasharray'))).toEqual(['4 3', '4 3'])
     expect(svgs.map((s) => s.querySelector('path')!.getAttribute('fill'))).toEqual([pal.amber, pal.coral])
@@ -324,62 +349,67 @@ describe('MemoryGraph', () => {
     expect(screen.getByText('冲突(1)')).toBeTruthy()
   })
 
-  it('孤立节点在统计里提示已单列（孤立取自后端给的 degree=0）', async () => {
-    await mountCy({
-      graph: {
-        nodes: [node(1, { degree: 0 }), node(2, { namespace: '配置', degree: 0 })],
-        edges: [],
-        truncated: false,
-      },
-    })
+  it('点击关系图例可只看某一类关系', () => {
+    const { container } = render(
+      <MemoryGraph
+        graph={{
+          ...graph,
+          edges: [
+            { id: 10, from_id: 1, to_id: 2, relation: 'supersedes', note: '' },
+            { id: 11, from_id: 1, to_id: 2, relation: 'conflicts', note: '' },
+          ],
+        }}
+        height={400}
+      />,
+    )
+    const btn = screen.getByRole('button', { name: /替代\(1\)/ })
+    fireEvent.click(btn)
+    expect(btn.getAttribute('aria-pressed')).toBe('true')
+    expect(container.querySelector('.mg-edge[data-edge-id="10"]')!.classList.contains('is-highlighted')).toBe(true)
+    expect(container.querySelector('.mg-edge[data-edge-id="11"]')!.classList.contains('is-dim')).toBe(true)
+  })
+
+  it('孤立节点在统计与画布区域里明确单列', () => {
+    const { container } = render(
+      <MemoryGraph
+        graph={{
+          nodes: [node(1, { degree: 0 }), node(2, { namespace: '配置', degree: 0 })],
+          edges: [],
+          truncated: false,
+        }}
+        height={400}
+      />,
+    )
     expect(screen.getByText(/2 条无关联已单列/)).toBeTruthy()
+    expect(container.querySelector('.mg-orphan-zone')).not.toBeNull()
+    expect(screen.getByText(/无可见关系 · 2/)).toBeTruthy()
   })
 
-  it('孤立节点被排到主连通块下方而不是堆在圆心', async () => {
-    const { cy } = await mountCy({
-      graph: {
-        nodes: [node(1), node(2), node(3, { degree: 0 }), node(4, { degree: 0 })],
-        edges: [{ id: 10, from_id: 1, to_id: 2, relation: 'related', note: '' }],
-        truncated: false,
-      },
-    })
-    const linkedBottom = Math.max(cy.getElementById('n1').position('y'), cy.getElementById('n2').position('y'))
-    const orphanTop = Math.min(cy.getElementById('n3').position('y'), cy.getElementById('n4').position('y'))
-    expect(orphanTop).toBeGreaterThan(linkedBottom)
-  })
-
-  it('提供缩放/适应/重排控制，且带无障碍名称', async () => {
-    const { cy } = await mountCy()
-    for (const name of ['放大', '缩小', '适应画布', '重新布局']) {
+  it('提供缩放、适应、重排与全屏控制，缩放读数随操作更新', () => {
+    render(<MemoryGraph graph={graph} height={400} />)
+    for (const name of ['放大', '缩小', '适应画布', '重新布局', '全屏查看']) {
       expect(screen.getByLabelText(name)).toBeTruthy()
     }
-    const before = cy.zoom()
-    await act(async () => {
-      fireEvent.click(screen.getByLabelText('放大'))
-    })
-    await waitFor(() => expect(cy.zoom()).toBeGreaterThan(before))
+    const readout = screen.getByLabelText(/当前缩放/)
+    const before = readout.textContent
+    fireEvent.click(screen.getByLabelText('放大'))
+    expect(readout.textContent).not.toBe(before)
   })
 
-  it('裁剪提示在 truncated 时出现', async () => {
-    await mountCy({ graph: { ...graph, truncated: true } })
+  it('裁剪提示在 truncated 时出现', () => {
+    render(<MemoryGraph graph={{ ...graph, truncated: true }} height={400} />)
     expect(screen.getByText(/节点过多已裁剪/)).toBeTruthy()
   })
 
-  it('画布带描述性 aria-label（列表视图是等价可读形式）', async () => {
-    const { container } = await mountCy()
-    const el = container.querySelector('[role="img"]')!
-    expect(el.getAttribute('aria-label')).toContain('2 条记忆、1 条关系')
-    expect(el.getAttribute('aria-label')).toContain('列表')
+  it('关系图容器带完整无障碍描述', () => {
+    render(<MemoryGraph graph={graph} height={400} />)
+    const region = screen.getByRole('region', { name: /2 条记忆、1 条关系/ })
+    expect(region.getAttribute('aria-label')).toContain('列表')
+    expect(within(region).getByText('支付回调幂等')).toBeTruthy()
   })
 
-  it('卸载时销毁 cytoscape 实例', async () => {
-    const { unmount, container } = render(<MemoryGraph graph={graph} height={400} />)
-    const host = container.querySelector<HTMLElement>('.mg-host')!
-    await flush()
-    await waitFor(() => expect(host.querySelector('canvas')).not.toBeNull())
-    const cy = cyOf(host)
-    expect(cy.destroyed()).toBe(false)
-    unmount()
-    expect(cy.destroyed()).toBe(true)
+  it('空图显示明确空态', () => {
+    render(<MemoryGraph graph={{ nodes: [], edges: [], truncated: false }} height={400} />)
+    expect(screen.getByText('当前筛选条件下没有可显示的节点')).toBeTruthy()
   })
 })

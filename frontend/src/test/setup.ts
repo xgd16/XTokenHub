@@ -14,7 +14,7 @@ if (typeof window !== 'undefined' && typeof window.matchMedia !== 'function') {
   })) as unknown as typeof window.matchMedia
 }
 
-// cytoscape 渲染器启动即 getContext('2d')，jsdom 返回 null 会直接抛错。
+// ECharts 渲染器启动即 getContext('2d')，jsdom 返回 null 会直接抛错。
 installCanvasStub()
 
 // ECharts 封装依赖 ResizeObserver；jsdom 没有实现，先给一个空桩。

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   App, Button, Empty, Form, Input, Popconfirm, Rate, Segmented, Select, Space, Table, Tag,
 } from 'antd'
@@ -127,6 +127,19 @@ export default function MemoryNamespace() {
     if (view === 'graph') loadGraph()
   }, [view, loadGraph])
 
+  // 关系图一次取回完整子图；搜索框在前端即时收窄节点，不必重新请求。
+  const visibleGraph = useMemo(() => {
+    if (!graph) return null
+    const keyword = debouncedQ.trim().toLowerCase()
+    if (!keyword) return graph
+    const nodes = graph.nodes.filter((n) => (
+      n.title.toLowerCase().includes(keyword)
+      || (n.namespace || '').toLowerCase().includes(keyword)
+      || kindLabel(n.kind).toLowerCase().includes(keyword)
+    ))
+    return { ...graph, nodes }
+  }, [graph, debouncedQ])
+
   // ---- 操作 ----
 
   const openCreate = () => {
@@ -190,6 +203,7 @@ export default function MemoryNamespace() {
       setDrawerOpen(false)
       await refreshMemoryNamespaces()
       await loadList()
+      if (view === 'graph') await loadGraph()
     } catch (e) {
       message.error((e as Error).message)
     }
@@ -201,6 +215,7 @@ export default function MemoryNamespace() {
       message.success('已删除（软删除）')
       await refreshMemoryNamespaces()
       await loadList()
+      if (view === 'graph') await loadGraph()
     } catch (e) {
       message.error((e as Error).message)
     }
@@ -310,11 +325,13 @@ export default function MemoryNamespace() {
         </div>
       </section>
 
-      <section className="obs-panel">
-        <Space wrap style={{ marginBottom: 12 }}>
+      <section className={`obs-panel${view === 'graph' ? ' memory-graph-panel' : ''}`}>
+        <Space wrap className={view === 'graph' ? 'memory-graph-filters' : undefined} style={{ marginBottom: view === 'graph' ? 0 : 12 }}>
           <Input.Search
             allowClear
-            placeholder={isAll ? '全局搜索记忆（中文/英文子串）' : `在「${nsTitle(ns)}」内搜索`}
+            placeholder={view === 'graph'
+              ? '在关系图中查找节点'
+              : (isAll ? '全局搜索记忆（中文/英文子串）' : `在「${nsTitle(ns)}」内搜索`)}
             style={{ width: 280 }}
             value={q}
             onChange={(e) => { setQ(e.target.value); setPage(1) }}
@@ -411,13 +428,24 @@ export default function MemoryNamespace() {
         )}
 
         {view === 'graph' && (
-          <div style={{ height: 560 }}>
-            {graphLoading ? (
-              <div style={{ padding: 40, textAlign: 'center', opacity: 0.6 }}>加载关系图…</div>
-            ) : graph && graph.nodes.length > 0 ? (
-              <MemoryGraph graph={graph} onSelect={openDetail} height={560} />
+          <div className="memory-graph-body">
+            {graphLoading && !graph ? (
+              <div className="memory-graph-state">加载关系图…</div>
+            ) : visibleGraph && visibleGraph.nodes.length > 0 ? (
+              <>
+                <MemoryGraph graph={visibleGraph} onSelect={openDetail} height="100%" />
+                {graphLoading && (
+                  <span className="memory-graph-refreshing" aria-live="polite">正在刷新…</span>
+                )}
+              </>
             ) : (
-              <Empty description="暂无节点（可先写入记忆并建立关系）" style={{ paddingTop: 120 }} />
+              <div className="memory-graph-state">
+                <Empty
+                  description={debouncedQ.trim()
+                    ? `没有匹配「${debouncedQ.trim()}」的节点`
+                    : '暂无节点（可先写入记忆并建立关系）'}
+                />
+              </div>
             )}
           </div>
         )}
@@ -443,6 +471,7 @@ export default function MemoryNamespace() {
           if (editing) {
             const res = await memoryApi.get(editing.id)
             setLinks(res.links)
+            if (view === 'graph') await loadGraph()
           }
         }}
         onOpenMemory={(id) => { setDrawerOpen(false); openDetail(id) }}

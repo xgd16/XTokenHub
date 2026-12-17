@@ -1,0 +1,562 @@
+/* 记忆关系图：宽屏星域工作台。节点、图例和控制条都使用页面设计变量，深浅主题自动适配。 */
+
+.mg-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg-base);
+}
+
+.mg-shell:fullscreen {
+  width: 100vw;
+  height: 100vh !important;
+  background: var(--bg-base);
+}
+
+.mg-toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border-faint);
+  background: color-mix(in srgb, var(--bg-elevated) 72%, transparent);
+}
+
+.mg-ns-list {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.mg-ns-list::-webkit-scrollbar {
+  display: none;
+}
+
+.mg-chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border-faint);
+  border-radius: 999px;
+  background: var(--card-tint);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.mg-chip:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.mg-chip.is-active {
+  color: var(--text-primary);
+  border-color: color-mix(in srgb, var(--accent) 58%, var(--border-faint));
+  background: var(--accent-dim);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.mg-chip-dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  box-shadow: 0 0 7px color-mix(in srgb, currentColor 30%, transparent);
+}
+
+.mg-toolbar-meta {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mg-summary {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+.mg-truncated {
+  max-width: 250px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--amber);
+  font-size: 11.5px;
+}
+
+.mg-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  cursor: grab;
+  background-color: var(--bg-base);
+  background-image: radial-gradient(
+    color-mix(in srgb, var(--text-faint) 24%, transparent) 1px,
+    transparent 1.25px
+  );
+  background-size: 24px 24px;
+  background-position: 12px 12px;
+}
+
+.mg-stage.is-panning {
+  cursor: grabbing;
+}
+
+.mg-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.mg-empty {
+  height: 100%;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  color: var(--text-faint);
+  font-size: 13px;
+}
+
+/* —— 连线 —— */
+.mg-edge {
+  transition: opacity 0.16s ease;
+}
+
+.mg-edge-line {
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+  transition: stroke-width 0.16s ease;
+}
+
+.mg-edge.is-highlighted .mg-edge-line {
+  filter: drop-shadow(0 0 2px color-mix(in srgb, currentColor 35%, transparent));
+}
+
+.mg-edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 14px;
+  pointer-events: stroke;
+  cursor: crosshair;
+}
+
+.mg-edge-label rect {
+  fill: var(--bg-elevated);
+  stroke: var(--border-faint);
+  stroke-width: 1px;
+}
+
+.mg-edge-label text {
+  fill: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+/* —— 无关系节点区 —— */
+.mg-orphan-zone rect {
+  fill: color-mix(in srgb, var(--track-bg) 42%, transparent);
+  stroke: var(--border-faint);
+  stroke-width: 1px;
+  stroke-dasharray: 5 6;
+}
+
+.mg-orphan-zone text {
+  fill: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+}
+
+/* —— 记忆卡片节点 —— */
+.mg-node {
+  cursor: grab;
+  outline: none;
+  transition: opacity 0.16s ease;
+}
+
+.mg-node.is-dragging {
+  cursor: grabbing;
+}
+
+.mg-node.is-dim {
+  opacity: 0.14;
+}
+
+.mg-node-bg {
+  fill: var(--bg-elevated);
+  transition: fill 0.16s ease, stroke-width 0.16s ease;
+}
+
+.mg-node:hover .mg-node-bg,
+.mg-node.is-hovered .mg-node-bg {
+  fill: var(--bg-panel);
+}
+
+.mg-node.is-selected .mg-node-bg {
+  fill: color-mix(in srgb, var(--accent) 8%, var(--bg-elevated));
+  stroke: var(--accent) !important;
+  stroke-width: 2.5px;
+}
+
+.mg-node.is-orphan .mg-node-bg {
+  fill-opacity: 0.72;
+}
+
+.mg-node-glow {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 5px;
+  opacity: 0.16;
+  pointer-events: none;
+}
+
+.mg-node:focus-visible .mg-node-glow {
+  opacity: 0.42;
+}
+
+.mg-node:focus-visible .mg-node-bg {
+  stroke: var(--accent) !important;
+  stroke-width: 2.5px;
+}
+
+.mg-node-accent {
+  pointer-events: none;
+}
+
+.mg-node-title {
+  fill: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.005em;
+  pointer-events: none;
+}
+
+.mg-node.is-orphan .mg-node-title {
+  fill: var(--text-secondary);
+}
+
+.mg-node-pin {
+  fill: var(--amber);
+  pointer-events: none;
+}
+
+/* —— 悬浮详情 —— */
+.mg-popover {
+  position: absolute;
+  z-index: 5;
+  width: 292px;
+  max-width: calc(100% - 20px);
+  padding: 12px;
+  border: 1px solid var(--tooltip-border, var(--border-strong));
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  box-shadow: 0 18px 44px -18px rgba(0, 0, 0, 0.62), 0 0 0 1px var(--border-faint);
+  color: var(--text-primary);
+  cursor: default;
+}
+
+.mg-popover-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.mg-popover-title .mg-chip-dot {
+  margin-top: 6px;
+}
+
+.mg-popover-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px 10px;
+  flex-wrap: wrap;
+  margin-top: 7px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.mg-popover-pin {
+  color: var(--amber) !important;
+}
+
+.mg-popover-neighbors {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-faint);
+  max-height: 178px;
+  overflow-y: auto;
+}
+
+.mg-popover-neighbors button {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mg-popover-neighbors button:hover {
+  background: var(--track-bg);
+  color: var(--text-primary);
+}
+
+.mg-rel-tag {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--track-bg);
+  color: var(--text-secondary);
+  font-size: 10px;
+  line-height: 18px;
+}
+
+.mg-popover-more {
+  padding: 5px 6px 0;
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+/* —— 底部图例 + 操作区 —— */
+.mg-footer {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 46px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border-faint);
+  background: color-mix(in srgb, var(--bg-elevated) 72%, transparent);
+}
+
+.mg-rel-legend {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.mg-rel-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.mg-rel-item:hover {
+  color: var(--text-primary);
+  background: var(--track-bg);
+}
+
+.mg-rel-item.is-active {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: var(--accent-dim);
+}
+
+.mg-footer-right {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.mg-hint {
+  display: none;
+  color: var(--text-faint);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.mg-zoom-readout {
+  min-width: 42px;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  text-align: right;
+}
+
+.mg-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  border: 1px solid var(--border-faint);
+  border-radius: 8px;
+  background: var(--card-tint);
+}
+
+.mg-controls .ant-btn {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0;
+  color: var(--text-secondary);
+}
+
+.mg-controls .ant-btn:hover {
+  color: var(--text-primary) !important;
+  background: var(--track-bg) !important;
+}
+
+/* 关系图页面容器：图表模式直接吃掉首屏剩余高度，不再固定成 560px 的小窗。 */
+.obs-panel.memory-graph-panel {
+  padding: 0;
+  overflow: hidden;
+}
+
+.memory-graph-filters {
+  margin-bottom: 0 !important;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-faint);
+}
+
+.memory-graph-body {
+  position: relative;
+  height: clamp(620px, calc(100vh - 250px), 1200px);
+  height: clamp(620px, calc(100dvh - 250px), 1200px);
+  min-height: 0;
+}
+
+.memory-graph-state {
+  height: 100%;
+  display: grid;
+  place-items: center;
+  padding: 32px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.memory-graph-refreshing {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  z-index: 4;
+  padding: 3px 9px;
+  border: 1px solid var(--border-faint);
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 11px;
+  pointer-events: none;
+}
+
+@media (min-width: 1180px) {
+  .mg-hint {
+    display: inline;
+  }
+}
+
+@media (max-width: 767px) {
+  .mg-toolbar {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 6px;
+    padding: 7px 9px;
+  }
+
+  .mg-ns-list {
+    width: 100%;
+  }
+
+  .mg-toolbar-meta {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .mg-truncated {
+    max-width: 180px;
+  }
+
+  .mg-footer {
+    align-items: flex-start;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 6px 8px;
+  }
+
+  .mg-rel-legend {
+    width: 100%;
+  }
+
+  .mg-footer-right {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .mg-popover {
+    width: min(272px, calc(100% - 20px));
+  }
+
+  .memory-graph-body {
+    height: clamp(500px, calc(100vh - 220px), 760px);
+    height: clamp(500px, calc(100dvh - 220px), 760px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mg-chip,
+  .mg-edge,
+  .mg-edge-line,
+  .mg-node,
+  .mg-node-bg,
+  .mg-rel-item {
+    transition: none;
+  }
+}
