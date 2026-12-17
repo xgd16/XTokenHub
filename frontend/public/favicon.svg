@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="XTokenHub">
+  <defs>
+    <linearGradient id="bg" x1="9" y1="6" x2="55" y2="58" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#1286ee" />
+      <stop offset="1" stop-color="#18c9dd" />
+    </linearGradient>
+    <linearGradient id="shine" x1="32" y1="2" x2="32" y2="62" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fff" stop-opacity=".24" />
+      <stop offset="1" stop-color="#fff" stop-opacity=".03" />
+    </linearGradient>
+    <clipPath id="tile">
+      <rect x="2" y="2" width="60" height="60" rx="15" />
+    </clipPath>
+  </defs>
+
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bg)" />
+  <g clip-path="url(#tile)">
+    <rect x="2" y="2" width="60" height="60" fill="url(#shine)" />
+
+    <!-- 观测台网格：小尺寸下退为背景纹理 -->
+    <path d="M11 22h42M11 36h42M11 50h42" stroke="#fff" stroke-opacity=".12" stroke-width=".8" />
+
+    <!-- 上升路由/用量折线：偏移暗影让白色主线在浅色标签栏也清晰 -->
+    <path
+      d="M14.5 44.8 24.8 34.2l6.6 5.3 9.3-9.6 8.9-8.6"
+      fill="none"
+      stroke="#004c78"
+      stroke-opacity=".2"
+      stroke-width="4.8"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      transform="translate(0 1.1)"
+    />
+    <path
+      d="M14.5 44 24.8 33.4l6.6 5.3 9.3-9.6 8.9-8.6"
+      fill="none"
+      stroke="#fff"
+      stroke-width="4.2"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+
+    <!-- 起止节点：半透明光晕 + 实心圆心 -->
+    <circle cx="14.5" cy="44" r="4.7" fill="#fff" fill-opacity=".3" />
+    <circle cx="49.6" cy="20.5" r="4.7" fill="#fff" fill-opacity=".3" />
+    <circle cx="14.5" cy="44" r="2.8" fill="#fff" />
+    <circle cx="49.6" cy="20.5" r="2.8" fill="#fff" />
+  </g>
+</svg>
