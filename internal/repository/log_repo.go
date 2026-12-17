@@ -108,7 +108,8 @@ func (r *logRepo) List(ctx context.Context, f LogFilter, p pagination.Params) ([
 	if err := q.Count(&total).Error; err != nil {
 		return nil, 0, fmt.Errorf("count logs: %w", err)
 	}
-	err := q.Order("id DESC").Offset(p.Offset).Limit(p.Limit).Find(&items).Error
+	// 请求摘要走详情接口按需读取，列表保持精简。
+	err := q.Omit("request_summary").Order("id DESC").Offset(p.Offset).Limit(p.Limit).Find(&items).Error
 	// 空 slice 统一返回 []，避免 JSON 序列化成 null 破坏前端数组约定
 	if items == nil {
 		items = []model.RequestLog{}
@@ -558,7 +559,7 @@ func (r *logRepo) RecomputeBatch(ctx context.Context, from, to time.Time, afterI
 		q = q.Where("cost_usd IS NULL OR cost_usd <= 0")
 	}
 	var rows []model.RequestLog
-	err := q.Find(&rows).Error
+	err := q.Omit("request_summary").Find(&rows).Error
 	return rows, err
 }
 
@@ -766,7 +767,7 @@ func (r *logRepo) LiveSessions(ctx context.Context, in LiveSessionsInput) ([]Liv
 	if len(singleIDs) > 0 {
 		var fullRows []model.RequestLog
 		if err := r.db.WithContext(ctx).Model(&model.RequestLog{}).
-			Where("id IN ?", singleIDs).Find(&fullRows).Error; err != nil {
+			Omit("request_summary").Where("id IN ?", singleIDs).Find(&fullRows).Error; err != nil {
 			return nil, fmt.Errorf("live sessions full rows: %w", err)
 		}
 		for i := range fullRows {

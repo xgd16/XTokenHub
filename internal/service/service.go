@@ -288,6 +288,11 @@ func (s *LogService) List(ctx context.Context, in ListInput, p pagination.Params
 	return s.repo.List(ctx, f, p)
 }
 
+// Get 按 ID 查询单条请求日志（含请求头与请求摘要详情）。
+func (s *LogService) Get(ctx context.Context, id int64) (*model.RequestLog, error) {
+	return s.repo.Get(ctx, id)
+}
+
 // StatsService 统计业务。
 type StatsService struct {
 	repo  repository.RequestLogRepository

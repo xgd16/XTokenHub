@@ -16,6 +16,26 @@ export function DetailRows({ rows }: { rows: [string, ReactNode][] }) {
   )
 }
 
+/** 请求头 JSON 安全渲染：历史脏数据或原始串不再让详情抽屉崩溃。 */
+export function RequestHeaders({ raw }: { raw: string }) {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return <DetailRows rows={[['原始内容', raw]]} />
+    }
+    return (
+      <DetailRows
+        rows={Object.entries(parsed as Record<string, unknown>).map(([k, v]) => [
+          k,
+          Array.isArray(v) ? v.join(', ') : typeof v === 'string' ? v : JSON.stringify(v),
+        ])}
+      />
+    )
+  } catch {
+    return <DetailRows rows={[['原始内容', raw]]} />
+  }
+}
+
 /** 请求详情键值对（移动端表格展开行用；pending 为 true 时显示进行中状态）。 */
 export default function LogDetail({ r, pending }: { r: RequestLog; pending?: boolean }) {
   const rows: [string, string][] = [

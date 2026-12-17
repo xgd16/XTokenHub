@@ -88,6 +88,58 @@ func TestRequestLogListFilters(t *testing.T) {
 	}
 }
 
+// 请求摘要是详情专用字段：列表/实时会话不读取，按 ID Get 时完整返回。
+func TestRequestLogListOmitsSummaryAndGetReturnsIt(t *testing.T) {
+	db := NewTestDB(t)
+	repo := repository.NewRequestLogRepository(db)
+	ctx := context.Background()
+	wantSummary := `{"model":"m","reasoning_effort":"high","tool_calls_turn":2}`
+	log := model.RequestLog{
+		Protocol:       model.ProtocolChatCompletions,
+		ForwardMode:    model.ForwardNativePassthrough,
+		Model:          "m",
+		CreatedAt:      time.Now(),
+		RequestHeaders: `{"x-session-id":"s1"}`,
+		RequestSummary: wantSummary,
+	}
+	if err := repo.Create(ctx, &log); err != nil {
+		t.Fatal(err)
+	}
+
+	items, _, err := repo.List(ctx, repository.LogFilter{}, pagination.Normalize(1, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("items = %d", len(items))
+	}
+	if items[0].RequestSummary != "" {
+		t.Errorf("列表不应读取 request_summary: %q", items[0].RequestSummary)
+	}
+	if items[0].RequestHeaders == "" {
+		t.Error("请求头仍在列表中，不应误伤")
+	}
+
+	full, err := repo.Get(ctx, log.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if full.RequestSummary != wantSummary {
+		t.Errorf("详情摘要 = %q, want %q", full.RequestSummary, wantSummary)
+	}
+
+	sessions, err := repo.LiveSessions(ctx, repository.LiveSessionsInput{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 1 || sessions[0].LastRequest == nil {
+		t.Fatalf("sessions = %+v", sessions)
+	}
+	if sessions[0].LastRequest.RequestSummary != "" {
+		t.Errorf("实时会话散行不应携带 request_summary")
+	}
+}
+
 func TestRequestLogSummary(t *testing.T) {
 	db := NewTestDB(t)
 	repo := repository.NewRequestLogRepository(db)

@@ -201,6 +201,21 @@ func (h *LogHandler) List(c *gin.Context) {
 	resp.OKPage(c, items, total, p.Page, p.PerPage)
 }
 
+// Get GET /api/v1/logs/:id —— 请求详情（含列表刻意省略的轻量摘要）。
+func (h *LogHandler) Get(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		resp.Fail(c, errs.New(errs.CodeInvalidParams, "日志 ID 非法"))
+		return
+	}
+	item, err := h.svc.Get(c.Request.Context(), id)
+	if err != nil {
+		resp.Fail(c, err)
+		return
+	}
+	resp.OK(c, item)
+}
+
 // StatsHandler 统计接口。
 type StatsHandler struct {
 	svc *service.StatsService

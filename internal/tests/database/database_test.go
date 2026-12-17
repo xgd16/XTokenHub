@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"xtokenhub/internal/config"
+	"xtokenhub/internal/model"
 )
 
 func TestOpenMemoryAndMigrate(t *testing.T) {
@@ -30,6 +31,49 @@ func TestOpenMemoryAndMigrate(t *testing.T) {
 	// 迁移幂等
 	if err := database.Migrate(db); err != nil {
 		t.Errorf("重复迁移失败: %v", err)
+	}
+}
+
+// 旧版 request_params 明细快照在升级到轻量摘要时清理一次，不再保留上下文正文。
+func TestMigrateClearsLegacyRequestSnapshots(t *testing.T) {
+	db, err := database.Open(&config.DatabaseConfig{Path: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Migrate(db); err != nil {
+		t.Fatalf("初始化 Migrate: %v", err)
+	}
+	// 模拟上一版库结构：没有 request_summary，但存在 request_params 明细列。
+	if err := db.Migrator().DropColumn(&model.RequestLog{}, "request_summary"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("ALTER TABLE request_logs ADD COLUMN request_params TEXT").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("ALTER TABLE request_logs ADD COLUMN request_params_truncated numeric DEFAULT 0").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`INSERT INTO request_logs (protocol, forward_mode, model, created_at, request_params, request_params_truncated)
+		VALUES ('chat_completions', 'native_passthrough', 'm', CURRENT_TIMESTAMP, '{"messages":[{"content":"不应继续保留"}]}', 1)`).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := database.Migrate(db); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	var row struct {
+		RequestParams          string
+		RequestParamsTruncated bool
+		RequestSummary         string
+	}
+	if err := db.Table("request_logs").First(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	if row.RequestParams != "" || row.RequestParamsTruncated {
+		t.Errorf("旧明细快照未清理: params=%q truncated=%v", row.RequestParams, row.RequestParamsTruncated)
+	}
+	if !db.Migrator().HasColumn(&model.RequestLog{}, "request_summary") {
+		t.Error("未迁移 request_summary 列")
 	}
 }
 

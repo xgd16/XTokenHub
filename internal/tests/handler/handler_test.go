@@ -3,6 +3,7 @@ package handler_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -323,7 +324,22 @@ func TestGatewayEndpointsValidation(t *testing.T) {
 	_, env, _ := doJSON(t, srv, "GET", "/api/v1/logs", nil)
 	items := env["data"].(map[string]any)["items"].([]any)
 	if len(items) != 1 {
-		t.Errorf("无渠道请求应记录日志: %d", len(items))
+		t.Fatalf("无渠道请求应记录日志: %d", len(items))
+	}
+	item := items[0].(map[string]any)
+	if _, ok := item["request_summary"]; ok {
+		t.Error("日志列表不应携带详情专用字段 request_summary")
+	}
+	// 请求详情接口按需返回轻量摘要，不包含消息正文。
+	id := int(item["id"].(float64))
+	code, detailEnv, raw := doJSON(t, srv, "GET", fmt.Sprintf("/api/v1/logs/%d", id), nil)
+	if code != 200 || detailEnv["code"] != float64(0) {
+		t.Fatalf("GET 日志详情: %d %s", code, raw)
+	}
+	detail := detailEnv["data"].(map[string]any)
+	summary, _ := detail["request_summary"].(string)
+	if !strings.Contains(summary, `"model":"gpt-4o"`) || strings.Contains(summary, `"hi"`) {
+		t.Errorf("详情摘要错误: %q", summary)
 	}
 }
 

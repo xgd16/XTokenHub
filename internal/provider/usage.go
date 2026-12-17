@@ -160,6 +160,7 @@ type openaiStreamParser struct {
 	text     strings.Builder
 	args     strings.Builder
 	finish   string
+	tools    streamToolTracker
 }
 
 func (p *openaiStreamParser) Feed(data []byte) error {
@@ -185,6 +186,7 @@ func (p *openaiStreamParser) Feed(data []byte) error {
 	if err := json.Unmarshal(data, &chunk); err != nil {
 		return nil // 非法块直接跳过，不影响转发
 	}
+	p.tools.observe(data)
 	// chat/completions: choices[].delta.content（工具参数单独累积，不混入文本）
 	for _, ch := range chunk.Choices {
 		p.text.WriteString(ch.Delta.Content)
@@ -219,6 +221,9 @@ func (p *openaiStreamParser) Usage() (Usage, bool) { return p.usage, p.hasUsage 
 func (p *openaiStreamParser) Text() string         { return p.text.String() }
 func (p *openaiStreamParser) ArgsText() string     { return p.args.String() }
 func (p *openaiStreamParser) FinishReason() string { return p.finish }
+func (p *openaiStreamParser) ResponseToolCalls() int {
+	return p.tools.total()
+}
 
 // anthropicStreamParser 解析 messages 流式事件：
 // message_start(input_tokens/cache_read) / content_block_delta(text) / message_delta(output_tokens)。
@@ -228,6 +233,7 @@ type anthropicStreamParser struct {
 	text     strings.Builder
 	args     strings.Builder
 	finish   string
+	tools    streamToolTracker
 }
 
 func (p *anthropicStreamParser) Feed(data []byte) error {
@@ -247,6 +253,7 @@ func (p *anthropicStreamParser) Feed(data []byte) error {
 	if err := json.Unmarshal(data, &ev); err != nil {
 		return nil
 	}
+	p.tools.observe(data)
 	switch ev.Type {
 	case "content_block_delta":
 		p.text.WriteString(ev.Delta.Text)
@@ -284,4 +291,7 @@ func (p *anthropicStreamParser) Text() string     { return p.text.String() }
 func (p *anthropicStreamParser) ArgsText() string { return p.args.String() }
 func (p *anthropicStreamParser) FinishReason() string {
 	return p.finish
+}
+func (p *anthropicStreamParser) ResponseToolCalls() int {
+	return p.tools.total()
 }

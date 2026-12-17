@@ -82,6 +82,7 @@ func Register(engine *gin.Engine, d *Deps) {
 		api.GET("/logs", d.Logs.List)
 		api.GET("/logs/cleanup", d.Cleanup.Status)
 		api.POST("/logs/cleanup", d.Cleanup.Trigger)
+		api.GET("/logs/:id", d.Logs.Get)
 		api.GET("/stats/summary", d.Stats.Summary)
 		api.GET("/stats/trend", d.Stats.Trend)
 		api.GET("/stats/by-model", d.Stats.ByModel)

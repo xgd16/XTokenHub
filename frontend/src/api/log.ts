@@ -30,6 +30,8 @@ export interface RequestLog {
   user_agent: string
   session_id?: string // 调用方会话标识（入站 X-Session-Id 头），首页按会话聚合
   request_headers?: string
+  /** 入站请求关键信息摘要（不含消息正文/系统提示/工具 Schema）；列表不携带，详情接口按需返回。 */
+  request_summary?: string
   error: string
 }
 
@@ -79,6 +81,8 @@ export interface CleanupStatus {
 
 export const logApi = {
   list: (params: LogQuery) => request<PageData<RequestLog>>({ url: '/api/v1/logs', method: 'GET', params }),
+  /** 单条请求详情（含 request_summary / request_headers）。 */
+  get: (id: number) => request<RequestLog>({ url: `/api/v1/logs/${id}`, method: 'GET' }),
   /** 手动触发一次清理。 */
   triggerCleanup: () => request<CleanupResult>({ url: '/api/v1/logs/cleanup', method: 'POST' }),
   /** 清理状态。 */

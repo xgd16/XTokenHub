@@ -3,7 +3,8 @@ import { App, Button, Drawer, Input, Popconfirm, Select, Space, Switch, Table, T
 import type { TableColumnsType } from 'antd'
 import { ClearOutlined, LoadingOutlined, ReloadOutlined } from '@ant-design/icons'
 import LiveDuration from '../components/LiveDuration'
-import LogDetail, { DetailRows } from '../components/LogDetail'
+import LogDetail, { RequestHeaders } from '../components/LogDetail'
+import RequestSummary from '../components/RequestSummary'
 import { PageHero } from '../components/PageHero'
 import { channelApi, type Channel } from '../api/channel'
 import { keyApi, type APIKey } from '../api/key'
@@ -265,10 +266,36 @@ export default function RequestLogs() {
   // 详情 Drawer：点击行打开
   const [detailLog, setDetailLog] = useState<RequestLog | null>(null)
   const [drawerOpen, setDrawerOpen] = useState(false)
+  const [detailLoading, setDetailLoading] = useState(false)
   const showDetail = useCallback((r: RequestLog) => {
     setDetailLog(r)
     setDrawerOpen(true)
   }, [])
+  const detailID = drawerOpen ? detailLog?.id : undefined
+
+  // 列表刻意省略 request_summary；打开详情时按需拉取轻量摘要。
+  useEffect(() => {
+    if (!detailID) {
+      setDetailLoading(false)
+      return
+    }
+    let alive = true
+    setDetailLoading(true)
+    void logApi
+      .get(detailID)
+      .then((full) => {
+        if (alive) setDetailLog(full)
+      })
+      .catch((e) => {
+        if (alive) message.error((e as Error).message)
+      })
+      .finally(() => {
+        if (alive) setDetailLoading(false)
+      })
+    return () => {
+      alive = false
+    }
+  }, [detailID, message])
 
   const load = useCallback(
     async (p = page) => {
@@ -507,33 +534,25 @@ export default function RequestLogs() {
         }
         open={drawerOpen}
         onClose={() => setDrawerOpen(false)}
-        size={isMobile ? '100%' : 520}
+        size={isMobile ? '100%' : 760}
         destroyOnHidden
       >
         {detailLog && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-            {/* 基础字段（与移动端展开行一致） */}
-            <LogDetail r={detailLog} pending={isPending(detailLog)} />
-
-            {/* 额外字段：桌面详情 Drawer 专属 */}
-            <DetailRows
-              rows={[
-                ['会话 ID', detailLog.session_id || '—'],
-                ['花费', money(detailLog.cost_usd || 0)],
-                ['计价口径', costTip(detailLog)],
-              ]}
+            <RequestSummary
+              log={detailLog}
+              summary={detailLog.request_summary}
+              costText={money(detailLog.cost_usd || 0)}
+              costHint={costTip(detailLog)}
+              loading={detailLoading}
+              pending={isPending(detailLog)}
             />
 
             {/* 请求头 */}
             <div>
               <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 6, letterSpacing: '0.04em' }}>请求头</div>
               {detailLog.request_headers ? (
-                <DetailRows
-                  rows={Object.entries(JSON.parse(detailLog.request_headers)).map(([k, v]) => [
-                    k,
-                    Array.isArray(v) ? v.join(', ') : String(v),
-                  ])}
-                />
+                <RequestHeaders raw={detailLog.request_headers} />
               ) : (
                 <div style={{ color: 'var(--text-faint)', fontSize: 12, padding: '8px 0' }}>无请求头数据</div>
               )}

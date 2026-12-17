@@ -158,6 +158,7 @@ func (e *Executor) Handle(ctx context.Context, w http.ResponseWriter, req *Reque
 	// 发布快照副本：log 随后还会被写入（错误路径），总线是延迟序列化的。
 	log.ReqID = e.reqSeq.Add(1)
 	log.CreatedAt = start
+	encodeRequestSummary(log, summarizeRequest(req))
 	if e.bus != nil {
 		started := *log
 		e.bus.Publish(eventbus.EventRequestStarted, &started)
@@ -348,6 +349,7 @@ func (e *Executor) handleNonStream(ctx context.Context, w http.ResponseWriter, r
 		forwardErrorResponse(w, req.Protocol, log.UpstreamStatus, log.Error)
 		return nil
 	}
+	setResponseToolCalls(log, provider.CountResponseToolCalls(up, upstreamBody))
 
 	// usage 统计
 	log.DurationMS = time.Since(start).Milliseconds()
@@ -567,6 +569,17 @@ func (e *Executor) handleStream(ctx context.Context, w http.ResponseWriter, req 
 	} else {
 		applyUsage(log, e.estimateUsage(req, parser))
 	}
+	responseToolCalls := 0
+	if converter != nil {
+		if c, ok := converter.(provider.ResponseToolCounter); ok {
+			responseToolCalls = c.ResponseToolCalls()
+		}
+	} else if parser != nil {
+		if c, ok := parser.(provider.ResponseToolCounter); ok {
+			responseToolCalls = c.ResponseToolCalls()
+		}
+	}
+	setResponseToolCalls(log, responseToolCalls)
 	finalCompletion = log.CompletionTokens // 供吞吐会话收尾用精确值补齐
 	log.DurationMS = time.Since(start).Milliseconds()
 	// 流式无论成功/中断均已 committed，统一在此落库
@@ -675,7 +688,8 @@ func (e *Executor) finish(ctx context.Context, log *model.RequestLog) {
 		logger.L("gateway").Error("save request log", logger.Err(err))
 	}
 	if e.bus != nil {
-		e.bus.Publish(eventbus.EventRequestCompleted, log)
+		completed := *log
+		e.bus.Publish(eventbus.EventRequestCompleted, &completed)
 		e.bus.Publish(eventbus.EventStatsUpdated, nil)
 	}
 }

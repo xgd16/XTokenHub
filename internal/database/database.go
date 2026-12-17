@@ -99,6 +99,9 @@ func logEffectiveSettings(db *gorm.DB, maxConns int) {
 
 // Migrate 自动迁移全部业务表，并补建 AutoMigrate 建不了的 FTS5 虚表。
 func Migrate(db *gorm.DB) error {
+	hadRequestLogs := db.Migrator().HasTable(&model.RequestLog{})
+	hadRequestSummary := hadRequestLogs && db.Migrator().HasColumn(&model.RequestLog{}, "request_summary")
+
 	if err := db.AutoMigrate(
 		&model.Channel{},
 		&model.APIKey{},
@@ -120,10 +123,26 @@ func Migrate(db *gorm.DB) error {
 	); err != nil {
 		return fmt.Errorf("AutoMigrate: %w", err)
 	}
+	// 旧版曾保存完整请求体快照；升级到轻量摘要后一次性清空，避免历史上下文继续占库。
+	if hadRequestLogs && !hadRequestSummary {
+		if err := clearLegacyRequestSnapshots(db); err != nil {
+			return fmt.Errorf("clear legacy request params: %w", err)
+		}
+	}
 	if err := ensureMemoryFTS(db); err != nil {
 		return err
 	}
 	return nil
+}
+
+func clearLegacyRequestSnapshots(db *gorm.DB) error {
+	if !db.Migrator().HasColumn(&model.RequestLog{}, "request_params") {
+		return nil
+	}
+	if db.Migrator().HasColumn(&model.RequestLog{}, "request_params_truncated") {
+		return db.Exec("UPDATE request_logs SET request_params = '', request_params_truncated = 0 WHERE (request_params IS NOT NULL AND request_params <> '') OR (request_params_truncated IS NOT NULL AND request_params_truncated <> 0)").Error
+	}
+	return db.Exec("UPDATE request_logs SET request_params = '' WHERE request_params IS NOT NULL AND request_params <> ''").Error
 }
 
 // ensureMemoryFTS 建立记忆库全文索引虚表（AutoMigrate 无法创建虚拟表，用幂等 DDL 补）。

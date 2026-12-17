@@ -43,6 +43,9 @@ type RequestLog struct {
 	UserAgent      string `gorm:"size:256" json:"user_agent"` // 调用方 User-Agent，识别 agent 工具
 	SessionID      string `gorm:"size:128;index" json:"session_id"` // 调用方会话标识（X-Session-Id 头），控制台按会话聚合展示
 	RequestHeaders string `gorm:"size:4096" json:"request_headers"` // JSON 编码的请求头
+	// RequestSummary 入站请求的关键信息摘要（模型、思考强度、上下文规模、工具计数等），
+	// 只保存派生元数据，不保存消息正文/系统提示/工具 Schema 等上下文原文。
+	RequestSummary string `gorm:"size:4096" json:"request_summary,omitempty"`
 	Error          string `gorm:"size:1024" json:"error"`
 }
 

@@ -68,6 +68,11 @@ type ReqParams struct {
 	// Reasoning 归一化后的思维档位串（如 low/high/max，空 = 未携带）。
 	// 仅 chat 上游回写为 reasoning_effort，再由出站改写引擎翻译成 thinking 开关。
 	Reasoning string `json:"-"`
+	// ReasoningLabel / ReasoningBudgetTokens 仅用于请求摘要展示，不参与协议转换。
+	// Anthropic 标准 thinking 的 enabled/disabled 与 budget_tokens 无法直接映射成档位，
+	// 因此与 Reasoning 分开保留。
+	ReasoningLabel        string `json:"-"`
+	ReasoningBudgetTokens int64  `json:"-"`
 }
 
 // FullText 会话全部文本（用于估算输入 token）。
@@ -237,8 +242,9 @@ func parseOpenAIChatRequest(body []byte) (Conversation, ReqParams, error) {
 	params := ReqParams{
 		Model: req.Model, MaxTokens: deref(req.MaxTokens), Temperature: req.Temperature,
 		TopP: req.TopP, Stop: rawToStrings(req.Stop), Stream: req.Stream,
-		ToolChoice: parseToolChoice(req.ToolChoice),
-		Reasoning:  model.NormalizeTier(req.ReasoningEffort),
+		ToolChoice:     parseToolChoice(req.ToolChoice),
+		Reasoning:      model.NormalizeTier(req.ReasoningEffort),
+		ReasoningLabel: model.NormalizeTier(req.ReasoningEffort),
 	}
 	for _, t := range req.Tools {
 		if t.Function.Name == "" {
@@ -375,6 +381,7 @@ func parseResponsesRequest(body []byte) (Conversation, ReqParams, error) {
 		ToolChoice: parseToolChoice(req.ToolChoice)}
 	if req.Reasoning != nil {
 		params.Reasoning = model.NormalizeTier(req.Reasoning.Effort)
+		params.ReasoningLabel = params.Reasoning
 	}
 	for _, t := range req.Tools {
 		// responses 工具定义为扁平形态；web_search/file_search 等内置工具不映射
@@ -409,8 +416,12 @@ func parseAnthropicRequest(body []byte) (Conversation, ReqParams, error) {
 			Name string `json:"name"`
 		} `json:"tool_choice"`
 		Thinking *struct {
-			Type string `json:"type"`
+			Type         string `json:"type"`
+			BudgetTokens int64  `json:"budget_tokens"`
 		} `json:"thinking"`
+		OutputConfig *struct {
+			Effort string `json:"effort"`
+		} `json:"output_config"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		return Conversation{}, ReqParams{}, fmt.Errorf("解析 anthropic 请求: %w", err)
@@ -482,9 +493,24 @@ func parseAnthropicRequest(body []byte) (Conversation, ReqParams, error) {
 	params := ReqParams{Model: req.Model, MaxTokens: req.MaxTokens, Temperature: req.Temperature, TopP: req.TopP, Stop: req.Stop, Stream: req.Stream}
 	// thinking.type 伪档位（客户端把档位串塞进 type）按档位处理；
 	// 标准 enabled/disabled 是真实 thinking 配置，不在此转换（透传路径原样保留）。
-	if req.Thinking != nil && model.IsReasoningTier(req.Thinking.Type) {
-		params.Reasoning = model.NormalizeTier(req.Thinking.Type)
+	reasoningLabel := ""
+	if req.OutputConfig != nil && strings.TrimSpace(req.OutputConfig.Effort) != "" {
+		reasoningLabel = model.NormalizeTier(req.OutputConfig.Effort)
 	}
+	if req.Thinking != nil {
+		thinkingType := model.NormalizeTier(req.Thinking.Type)
+		params.ReasoningBudgetTokens = req.Thinking.BudgetTokens
+		if model.IsReasoningTier(req.Thinking.Type) {
+			params.Reasoning = thinkingType
+			reasoningLabel = thinkingType
+		} else if reasoningLabel == "" {
+			reasoningLabel = thinkingType
+		}
+	}
+	if reasoningLabel == "" {
+		reasoningLabel = params.Reasoning
+	}
+	params.ReasoningLabel = reasoningLabel
 	for _, t := range req.Tools {
 		if t.Name == "" {
 			continue

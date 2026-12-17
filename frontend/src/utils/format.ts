@@ -101,6 +101,40 @@ export function protocolShort(p: string): string {
   }
 }
 
+/** 协议全名（悬浮提示 / 详情用）。 */
+export function protocolFull(p: string): string {
+  switch (p) {
+    case 'chat_completions':
+      return 'Chat Completions'
+    case 'responses':
+      return 'Responses'
+    case 'messages':
+      return 'Messages'
+    default:
+      return p || '—'
+  }
+}
+
+/** 请求协议链路：转换请求显示「入站 → 上游」，透传只显示当前协议。 */
+export function protocolRoute(r: { protocol: string; upstream_protocol?: string; forward_mode?: string }): string {
+  if (!r.protocol) return '—'
+  const from = protocolShort(r.protocol)
+  if (r.forward_mode !== 'converted' || !r.upstream_protocol || r.upstream_protocol === r.protocol) {
+    return from
+  }
+  return `${from} → ${protocolShort(r.upstream_protocol)}`
+}
+
+/** 协议链路悬浮说明（使用协议全名）。 */
+export function protocolRouteTitle(r: { protocol: string; upstream_protocol?: string; forward_mode?: string }): string {
+  if (!r.protocol) return '—'
+  const from = protocolFull(r.protocol)
+  if (r.forward_mode !== 'converted') return from
+  if (!r.upstream_protocol) return `${from}（历史日志未记录目标协议）`
+  if (r.upstream_protocol === r.protocol) return from
+  return `${from} → ${protocolFull(r.upstream_protocol)}`
+}
+
 /** 转发模式短名。 */
 export function modeShort(m: string): string {
   return m === 'native_passthrough' ? '透传' : m === 'converted' ? '转换' : m

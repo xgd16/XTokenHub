@@ -4,7 +4,8 @@ import { Button, Card, Col, Drawer, Row, Segmented, Table, Tag, Tooltip, Typogra
 import { LoadingOutlined } from '@ant-design/icons'
 import TrendChart from '../components/TrendChart'
 import LiveDuration from '../components/LiveDuration'
-import LogDetail, { DetailRows } from '../components/LogDetail'
+import LogDetail, { RequestHeaders } from '../components/LogDetail'
+import RequestSummary from '../components/RequestSummary'
 import TokenHeatmap from '../components/TokenHeatmap'
 import ModelTrendChart from '../components/ModelTrendChart'
 import ModelDonut from '../components/ModelDonut'
@@ -331,7 +332,7 @@ function requestColumns(isMobile: boolean, onHeaders: (r: RequestLog) => void): 
       width: 80,
       render: (_, r) => (
         <Button size="small" type="text" onClick={() => onHeaders(r)}>
-          查看头
+          详情
         </Button>
       ),
     },
@@ -555,7 +556,7 @@ function sessionColumns(isMobile: boolean, onHeaders: (r: RequestLog) => void): 
         const r = singleOf(g)
         return r ? (
           <Button size="small" type="text" onClick={() => onHeaders(r)}>
-            查看头
+            详情
           </Button>
         ) : null
       },
@@ -958,13 +959,35 @@ export default function Dashboard() {
     return () => clearInterval(t)
   }, [])
 
-  // 查看请求头
-  const [headerLog, setHeaderLog] = useState<RequestLog | null>(null)
+  // 请求详情：列表中的请求参数被后端省略，打开 Drawer 时按 ID 补拉完整快照。
+  const [detailLog, setDetailLog] = useState<RequestLog | null>(null)
   const [drawerOpen, setDrawerOpen] = useState(false)
-  const showHeaders = useCallback((r: RequestLog) => {
-    setHeaderLog(r)
+  const [detailLoading, setDetailLoading] = useState(false)
+  const showDetail = useCallback((r: RequestLog) => {
+    setDetailLog(r)
     setDrawerOpen(true)
   }, [])
+  const detailID = drawerOpen ? detailLog?.id : undefined
+  useEffect(() => {
+    if (!detailID) {
+      setDetailLoading(false)
+      return
+    }
+    let alive = true
+    setDetailLoading(true)
+    void logApi
+      .get(detailID)
+      .then((full) => {
+        if (alive) setDetailLog(full)
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (alive) setDetailLoading(false)
+      })
+    return () => {
+      alive = false
+    }
+  }, [detailID])
 
   // 会话展示：后端全量聚合 + 未落库实时行叠加（合计口径由后端保证，不因窗口截断而残缺）
   const liveGroups = useMemo(
@@ -1272,27 +1295,43 @@ export default function Dashboard() {
           isMobile={isMobile}
           expandedKeys={expandedKeys}
           onExpandedKeysChange={handleExpandedKeysChange}
-          onHeaders={showHeaders}
+          onHeaders={showDetail}
           onLoad={loadSessionDetail}
         />
       </Card>
 
       <Drawer
-        title="请求头"
+        title={
+          detailLog ? (
+            <span className="mono" style={{ fontSize: 14 }}>
+              {detailLog.model}
+              <span style={{ color: 'var(--text-faint)', fontSize: 12, marginLeft: 8 }}>#{detailLog.id ?? '—'}</span>
+            </span>
+          ) : '请求详情'
+        }
         open={drawerOpen}
         onClose={() => setDrawerOpen(false)}
-        size={isMobile ? '100%' : 520}
+        size={isMobile ? '100%' : 760}
         destroyOnHidden
       >
-        {headerLog?.request_headers ? (
-          <DetailRows
-            rows={Object.entries(JSON.parse(headerLog.request_headers)).map(([k, v]) => [
-              k,
-              Array.isArray(v) ? v.join(', ') : String(v),
-            ])}
-          />
-        ) : (
-          <div style={{ color: 'var(--text-faint)', padding: '24px 0', textAlign: 'center' }}>无请求头数据</div>
+        {detailLog && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <RequestSummary
+              log={detailLog}
+              summary={detailLog.request_summary}
+              costText={money(detailLog.cost_usd || 0)}
+              loading={detailLoading}
+              pending={isPending(detailLog)}
+            />
+            <div>
+              <div style={{ fontSize: 12, color: 'var(--text-faint)', marginBottom: 6, letterSpacing: '0.04em' }}>请求头</div>
+              {detailLog.request_headers ? (
+                <RequestHeaders raw={detailLog.request_headers} />
+              ) : (
+                <div style={{ color: 'var(--text-faint)', fontSize: 12, padding: '8px 0' }}>无请求头数据</div>
+              )}
+            </div>
+          </div>
         )}
       </Drawer>
     </Reveal>

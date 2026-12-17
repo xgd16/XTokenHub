@@ -81,6 +81,14 @@ func (b *streamConvBase) Text() string { return b.parser.Text() }
 // ArgsText 已累积的工具调用参数 JSON 串（估算兜底用）。
 func (b *streamConvBase) ArgsText() string { return b.parser.ArgsText() }
 
+// ResponseToolCalls 本次响应新发起的工具调用数（由底层流式解析器统计）。
+func (b *streamConvBase) ResponseToolCalls() int {
+	if c, ok := b.parser.(ResponseToolCounter); ok {
+		return c.ResponseToolCalls()
+	}
+	return 0
+}
+
 // estText 全量估算文本（文本 + 工具参数）。
 func (b *streamConvBase) estText() string { return b.parser.Text() + b.parser.ArgsText() }
 
