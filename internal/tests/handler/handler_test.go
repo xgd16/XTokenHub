@@ -98,7 +98,7 @@ func newTestEnvFull(t *testing.T, requireKey bool) (*gorm.DB, *gin.Engine, *http
 		t.Fatalf("播种记忆库设置: %v", err)
 	}
 	memoryClassifier := service.NewMemoryClassifier(memoryRepo, memoryNsRepo, memorySettingsRepo, chRepo,
-		&stubClassifierLLM{}, service.MemoryClassifyOptions{})
+		&stubClassifierLLM{}, memorySvc, service.MemoryClassifyOptions{})
 	exec := gateway.NewExecutor(chRepo, logRepo, bus, upstreamTimeout)
 	exec.SetPricing(costSvc)
 	// 思维档位改写：规则存内存库并接入网关出站链路
@@ -114,17 +114,17 @@ func newTestEnvFull(t *testing.T, requireKey bool) (*gorm.DB, *gin.Engine, *http
 		"assets/app.js": &fstest.MapFile{Data: []byte("console.log(1)")},
 	}
 	router.Register(engine, &router.Deps{
-		Cfg:      &config.Config{},
-		Channels: admin.NewChannelHandler(channelSvc),
-		Keys:     admin.NewKeyHandler(keySvc),
-		Logs:     admin.NewLogHandler(logSvc),
-		Stats:    admin.NewStatsHandler(statsSvc),
-		Pricing:  admin.NewPricingHandler(costSvc),
-		Holidays: admin.NewHolidayHandler(holidaySvc),
+		Cfg:            &config.Config{},
+		Channels:       admin.NewChannelHandler(channelSvc),
+		Keys:           admin.NewKeyHandler(keySvc),
+		Logs:           admin.NewLogHandler(logSvc),
+		Stats:          admin.NewStatsHandler(statsSvc),
+		Pricing:        admin.NewPricingHandler(costSvc),
+		Holidays:       admin.NewHolidayHandler(holidaySvc),
 		ReasonRewrites: admin.NewReasoningRewriteHandler(reasoningSvc),
-		WS:       admin.NewWSHandler(hub),
-		Gateway:  gwhandler.NewHandler(exec, keySvc, requireKey, 1<<20),
-		WebFS:    memFS,
+		WS:             admin.NewWSHandler(hub),
+		Gateway:        gwhandler.NewHandler(exec, keySvc, requireKey, 1<<20),
+		WebFS:          memFS,
 		// 记忆库三面：Agent API 鉴权跟随 requireKey，控制台沿用无鉴权
 		MemoryEnabled: true,
 		MemoryAgent: memoryhandler.NewHandler(memorySvc, memoryhandler.Options{

@@ -16,10 +16,34 @@ import (
 
 // FTS 索引列截断上限（runes）：索引只服务检索，正文全量存 memories.content。
 const (
-	ftsTitleRunes   = 128
-	ftsContentRunes = 4000
-	ftsTagsRunes    = 256
+	ftsTitleRunes = 128
+	ftsTagsRunes  = 256
 )
+
+// memoryTxKey 记忆库事务上下文键：记忆/命名空间/关系/设置四个仓储共享同一个 *gorm.DB 事务。
+type memoryTxKey struct{}
+
+// memoryTxFromCtx 读取事务上下文。
+func memoryTxFromCtx(ctx context.Context) (*gorm.DB, bool) {
+	tx, ok := ctx.Value(memoryTxKey{}).(*gorm.DB)
+	return tx, ok && tx != nil
+}
+
+// memoryDB 返回当前上下文的数据库句柄（有事务则复用事务）。
+func memoryDB(ctx context.Context, db *gorm.DB) *gorm.DB {
+	if tx, ok := memoryTxFromCtx(ctx); ok {
+		return tx.WithContext(ctx)
+	}
+	return db.WithContext(ctx)
+}
+
+// memoryTx 在当前事务内执行；不在事务中时新开事务。
+func memoryTx(ctx context.Context, db *gorm.DB, fn func(*gorm.DB) error) error {
+	if tx, ok := memoryTxFromCtx(ctx); ok {
+		return fn(tx.WithContext(ctx))
+	}
+	return db.WithContext(ctx).Transaction(fn)
+}
 
 // MemoryRepo 记忆数据访问实现（memories 表 + memories_fts 虚表手动同步）。
 type MemoryRepo struct {
@@ -40,14 +64,24 @@ func syncFTS(tx *gorm.DB, m *model.Memory) error {
 		"INSERT INTO memories_fts(rowid, title_seg, content_seg, tags_seg) VALUES (?, ?, ?, ?)",
 		m.ID,
 		textseg.Segmented(textseg.Clip(m.Title, ftsTitleRunes)),
-		textseg.Segmented(textseg.Clip(m.Content, ftsContentRunes)),
+		textseg.Segmented(m.Content),
 		textseg.Segmented(textseg.Clip(m.Tags, ftsTagsRunes)),
 	).Error
 }
 
+// WithinTransaction 在同一 SQLite 事务内执行 fn；记忆库各仓储会从 ctx 复用该事务。
+func (r *MemoryRepo) WithinTransaction(ctx context.Context, fn func(context.Context) error) error {
+	if _, ok := memoryTxFromCtx(ctx); ok {
+		return fn(ctx)
+	}
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return fn(context.WithValue(ctx, memoryTxKey{}, tx))
+	})
+}
+
 // Create 写入记忆并同步 FTS 索引。
 func (r *MemoryRepo) Create(ctx context.Context, m *model.Memory) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return memoryTx(ctx, r.db, func(tx *gorm.DB) error {
 		if err := tx.Create(m).Error; err != nil {
 			return err
 		}
@@ -57,7 +91,7 @@ func (r *MemoryRepo) Create(ctx context.Context, m *model.Memory) error {
 
 // Update 全字段更新并同步 FTS 索引。
 func (r *MemoryRepo) Update(ctx context.Context, m *model.Memory) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return memoryTx(ctx, r.db, func(tx *gorm.DB) error {
 		if err := tx.Save(m).Error; err != nil {
 			return err
 		}
@@ -68,7 +102,7 @@ func (r *MemoryRepo) Update(ctx context.Context, m *model.Memory) error {
 // Get 按 id 读取。
 func (r *MemoryRepo) Get(ctx context.Context, id int64) (*model.Memory, error) {
 	var m model.Memory
-	err := r.db.WithContext(ctx).First(&m, id).Error
+	err := memoryDB(ctx, r.db).First(&m, id).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, errs.New(errs.CodeNotFound, "记忆不存在")
 	}
@@ -81,7 +115,7 @@ func (r *MemoryRepo) Get(ctx context.Context, id int64) (*model.Memory, error) {
 // GetByHash 同命名空间内按内容哈希查活跃记忆（写入去重）。
 func (r *MemoryRepo) GetByHash(ctx context.Context, hash, namespace string) (*model.Memory, error) {
 	var m model.Memory
-	err := r.db.WithContext(ctx).
+	err := memoryDB(ctx, r.db).
 		Where("content_hash = ? AND namespace = ? AND status = ?", hash, namespace, model.MemoryStatusActive).
 		First(&m).Error
 	if err != nil {
@@ -93,7 +127,7 @@ func (r *MemoryRepo) GetByHash(ctx context.Context, hash, namespace string) (*mo
 // ClearNamespace 把某命名空间的记忆移回未分类（清空归属来源，便于重新分类）。
 func (r *MemoryRepo) ClearNamespace(ctx context.Context, namespace string) (int64, error) {
 	var moved int64
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := memoryTx(ctx, r.db, func(tx *gorm.DB) error {
 		var err error
 		moved, err = clearNamespaceTx(tx, namespace)
 		return err
@@ -155,9 +189,9 @@ func (r *MemoryRepo) Search(ctx context.Context, match string, f MemoryFilter, l
 	if limit <= 0 {
 		limit = 50
 	}
-	q := r.db.WithContext(ctx).
+	q := memoryDB(ctx, r.db).
 		Table("memories_fts").
-		Select("m.*, bm25(memories_fts) AS score").
+		Select("m.*, bm25(memories_fts, 3.0, 1.0, 0.25) AS score").
 		Joins("JOIN memories m ON m.id = memories_fts.rowid").
 		Where("memories_fts MATCH ?", match)
 	q = applyMemoryFilter(q, f, "m.")
@@ -176,7 +210,7 @@ func (r *MemoryRepo) LikeSearch(ctx context.Context, needle string, f MemoryFilt
 	if limit <= 0 {
 		limit = 50
 	}
-	q := r.db.WithContext(ctx).Model(&model.Memory{})
+	q := memoryDB(ctx, r.db).Model(&model.Memory{})
 	q = applyMemoryFilter(q, f, "")
 	items := make([]model.Memory, 0, limit)
 	err := q.Where(`(content LIKE ? ESCAPE '\' OR title LIKE ? ESCAPE '\')`,
@@ -197,7 +231,7 @@ func (r *MemoryRepo) List(ctx context.Context, f MemoryFilter, sort string, offs
 	if limit <= 0 {
 		limit = 20
 	}
-	q := r.db.WithContext(ctx).Model(&model.Memory{})
+	q := memoryDB(ctx, r.db).Model(&model.Memory{})
 	q = applyMemoryFilter(q, f, "")
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
@@ -227,7 +261,7 @@ func (r *MemoryRepo) GraphNodes(ctx context.Context, f MemoryFilter, limit int) 
 	if limit <= 0 {
 		limit = 150
 	}
-	q := r.db.WithContext(ctx).Model(&model.Memory{})
+	q := memoryDB(ctx, r.db).Model(&model.Memory{})
 	q = applyMemoryFilter(q, f, "")
 	items := make([]model.Memory, 0, limit)
 	err := q.Order("pinned DESC, importance DESC, access_count DESC, updated_at DESC").
@@ -240,7 +274,7 @@ func (r *MemoryRepo) TouchAccess(ctx context.Context, ids []int64, at time.Time)
 	if len(ids) == 0 {
 		return nil
 	}
-	return r.db.WithContext(ctx).Model(&model.Memory{}).
+	return memoryDB(ctx, r.db).Model(&model.Memory{}).
 		Where("id IN ?", ids).
 		Updates(map[string]any{
 			"access_count":     gorm.Expr("access_count + 1"),
@@ -255,7 +289,7 @@ func (r *MemoryRepo) NamespaceCounts(ctx context.Context) (map[string]int64, err
 		N         int64
 	}
 	var rows []row
-	err := r.db.WithContext(ctx).Model(&model.Memory{}).
+	err := memoryDB(ctx, r.db).Model(&model.Memory{}).
 		Select("namespace, COUNT(*) AS n").
 		Where("status = ?", model.MemoryStatusActive).
 		Group("namespace").Scan(&rows).Error
@@ -271,7 +305,7 @@ func (r *MemoryRepo) NamespaceCounts(ctx context.Context) (map[string]int64, err
 
 // Stats 记忆库总览。
 func (r *MemoryRepo) Stats(ctx context.Context) (*MemoryStats, error) {
-	db := r.db.WithContext(ctx)
+	db := memoryDB(ctx, r.db)
 	st := &MemoryStats{ByKind: map[string]int64{}, ByNamespace: map[string]int64{}}
 
 	type cntRow struct {
@@ -334,7 +368,7 @@ func (r *MemoryRepo) Stats(ctx context.Context) (*MemoryStats, error) {
 // RebuildFTS 重建全文索引（修复用）：清空后按现存记忆（不含已删除）重灌。
 func (r *MemoryRepo) RebuildFTS(ctx context.Context) (int, error) {
 	n := 0
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := memoryTx(ctx, r.db, func(tx *gorm.DB) error {
 		if err := tx.Exec("DELETE FROM memories_fts").Error; err != nil {
 			return err
 		}
@@ -366,14 +400,14 @@ func NewMemoryNamespaceRepository(db *gorm.DB) MemoryNamespaceRepository {
 // List 全部命名空间，按名称升序。
 func (r *MemoryNamespaceRepo) List(ctx context.Context) ([]model.MemoryNamespace, error) {
 	items := make([]model.MemoryNamespace, 0)
-	err := r.db.WithContext(ctx).Order("name ASC").Find(&items).Error
+	err := memoryDB(ctx, r.db).Order("name ASC").Find(&items).Error
 	return items, err
 }
 
 // GetByName 按名称读取。
 func (r *MemoryNamespaceRepo) GetByName(ctx context.Context, name string) (*model.MemoryNamespace, error) {
 	var ns model.MemoryNamespace
-	err := r.db.WithContext(ctx).Where("name = ?", name).First(&ns).Error
+	err := memoryDB(ctx, r.db).Where("name = ?", name).First(&ns).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, errs.New(errs.CodeNotFound, "命名空间不存在: "+name)
 	}
@@ -386,7 +420,7 @@ func (r *MemoryNamespaceRepo) GetByName(ctx context.Context, name string) (*mode
 // GetByID 按 id 读取。
 func (r *MemoryNamespaceRepo) GetByID(ctx context.Context, id int64) (*model.MemoryNamespace, error) {
 	var ns model.MemoryNamespace
-	err := r.db.WithContext(ctx).First(&ns, id).Error
+	err := memoryDB(ctx, r.db).First(&ns, id).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, errs.New(errs.CodeNotFound, "命名空间不存在")
 	}
@@ -402,7 +436,7 @@ func (r *MemoryNamespaceRepo) Ensure(ctx context.Context, name, description, cre
 	if name == "" {
 		return false, errs.New(errs.CodeInvalidParams, "命名空间名不能为空")
 	}
-	res := r.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&model.MemoryNamespace{
+	res := memoryDB(ctx, r.db).Clauses(clause.OnConflict{DoNothing: true}).Create(&model.MemoryNamespace{
 		Name: name, Description: description, CreatedBy: createdBy,
 	})
 	if res.Error != nil {
@@ -413,7 +447,7 @@ func (r *MemoryNamespaceRepo) Ensure(ctx context.Context, name, description, cre
 
 // Update 更新描述。
 func (r *MemoryNamespaceRepo) Update(ctx context.Context, ns *model.MemoryNamespace) error {
-	return r.db.WithContext(ctx).Model(&model.MemoryNamespace{}).
+	return memoryDB(ctx, r.db).Model(&model.MemoryNamespace{}).
 		Where("id = ?", ns.ID).
 		Updates(map[string]any{"description": ns.Description}).Error
 }
@@ -428,7 +462,7 @@ func (r *MemoryNamespaceRepo) Rename(ctx context.Context, from, to string) (int6
 		return 0, nil
 	}
 	var moved int64
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := memoryTx(ctx, r.db, func(tx *gorm.DB) error {
 		var n int64
 		if err := tx.Model(&model.MemoryNamespace{}).Where("name = ?", to).Count(&n).Error; err != nil {
 			return err
@@ -463,7 +497,7 @@ func (r *MemoryNamespaceRepo) Merge(ctx context.Context, from, to string) (int64
 		return 0, errs.New(errs.CodeInvalidParams, "不能合并到自身")
 	}
 	var moved int64
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := memoryTx(ctx, r.db, func(tx *gorm.DB) error {
 		var n int64
 		if err := tx.Model(&model.MemoryNamespace{}).Where("name = ?", to).Count(&n).Error; err != nil {
 			return err
@@ -487,7 +521,7 @@ func (r *MemoryNamespaceRepo) Merge(ctx context.Context, from, to string) (int64
 // Delete 删除注册行并把其记忆移回未分类。
 func (r *MemoryNamespaceRepo) Delete(ctx context.Context, id int64) (int64, error) {
 	var moved int64
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := memoryTx(ctx, r.db, func(tx *gorm.DB) error {
 		var ns model.MemoryNamespace
 		if err := tx.First(&ns, id).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -517,7 +551,7 @@ func NewMemoryLinkRepository(db *gorm.DB) MemoryLinkRepository {
 
 // Add 建边；已存在时幂等返回既有行。
 func (r *MemoryLinkRepo) Add(ctx context.Context, l *model.MemoryLink) (*model.MemoryLink, error) {
-	db := r.db.WithContext(ctx)
+	db := memoryDB(ctx, r.db)
 	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(l).Error; err != nil {
 		return nil, err
 	}
@@ -534,7 +568,7 @@ func (r *MemoryLinkRepo) Add(ctx context.Context, l *model.MemoryLink) (*model.M
 
 // Delete 按 id 删边。
 func (r *MemoryLinkRepo) Delete(ctx context.Context, id int64) error {
-	db := r.db.WithContext(ctx)
+	db := memoryDB(ctx, r.db)
 	var l model.MemoryLink
 	if err := db.First(&l, id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -548,7 +582,7 @@ func (r *MemoryLinkRepo) Delete(ctx context.Context, id int64) error {
 // ListByMemory 与某条记忆相关的全部边。
 func (r *MemoryLinkRepo) ListByMemory(ctx context.Context, id int64) ([]model.MemoryLink, error) {
 	items := make([]model.MemoryLink, 0)
-	err := r.db.WithContext(ctx).
+	err := memoryDB(ctx, r.db).
 		Where("from_id = ? OR to_id = ?", id, id).
 		Order("id ASC").Find(&items).Error
 	return items, err
@@ -556,7 +590,7 @@ func (r *MemoryLinkRepo) ListByMemory(ctx context.Context, id int64) ([]model.Me
 
 // DeleteAutoByMemory 回收某条记忆发出的自动边（只删指定建边者，避免误伤显式关系）。
 func (r *MemoryLinkRepo) DeleteAutoByMemory(ctx context.Context, memoryID int64, createdBy string) (int64, error) {
-	tx := r.db.WithContext(ctx).
+	tx := memoryDB(ctx, r.db).
 		Where("from_id = ? AND created_by = ?", memoryID, createdBy).
 		Delete(&model.MemoryLink{})
 	return tx.RowsAffected, tx.Error
@@ -568,7 +602,7 @@ func (r *MemoryLinkRepo) ListForNodes(ctx context.Context, ids []int64) ([]model
 		return []model.MemoryLink{}, nil
 	}
 	items := make([]model.MemoryLink, 0)
-	err := r.db.WithContext(ctx).
+	err := memoryDB(ctx, r.db).
 		Where("from_id IN ? AND to_id IN ?", ids, ids).
 		Order("id ASC").Find(&items).Error
 	return items, err
@@ -577,7 +611,7 @@ func (r *MemoryLinkRepo) ListForNodes(ctx context.Context, ids []int64) ([]model
 // Count 边总数。
 func (r *MemoryLinkRepo) Count(ctx context.Context) (int64, error) {
 	var n int64
-	err := r.db.WithContext(ctx).Model(&model.MemoryLink{}).Count(&n).Error
+	err := memoryDB(ctx, r.db).Model(&model.MemoryLink{}).Count(&n).Error
 	return n, err
 }
 
@@ -594,7 +628,7 @@ func NewMemorySettingsRepository(db *gorm.DB) MemorySettingsRepository {
 // Get 读取单行设置。
 func (r *MemorySettingsRepo) Get(ctx context.Context) (*model.MemorySettings, error) {
 	var s model.MemorySettings
-	if err := r.db.WithContext(ctx).First(&s, 1).Error; err != nil {
+	if err := memoryDB(ctx, r.db).First(&s, 1).Error; err != nil {
 		return nil, err
 	}
 	return &s, nil
@@ -602,12 +636,12 @@ func (r *MemorySettingsRepo) Get(ctx context.Context) (*model.MemorySettings, er
 
 // Save 全量保存（首次播种用）。
 func (r *MemorySettingsRepo) Save(ctx context.Context, s *model.MemorySettings) error {
-	return r.db.WithContext(ctx).Save(s).Error
+	return memoryDB(ctx, r.db).Save(s).Error
 }
 
 // UpdateConfig 只更新分类配置列（双写者：不碰任务状态列）。
 func (r *MemorySettingsRepo) UpdateConfig(ctx context.Context, s *model.MemorySettings) error {
-	return r.db.WithContext(ctx).Model(&model.MemorySettings{}).
+	return memoryDB(ctx, r.db).Model(&model.MemorySettings{}).
 		Where("id = ?", 1).
 		Updates(map[string]any{
 			"classifier_channel_id": s.ClassifierChannelID,
@@ -617,7 +651,7 @@ func (r *MemorySettingsRepo) UpdateConfig(ctx context.Context, s *model.MemorySe
 
 // UpdateJobStatus 只更新任务状态列（双写者：不碰分类配置列）。
 func (r *MemorySettingsRepo) UpdateJobStatus(ctx context.Context, st MemoryJobStatus) error {
-	return r.db.WithContext(ctx).Model(&model.MemorySettings{}).
+	return memoryDB(ctx, r.db).Model(&model.MemorySettings{}).
 		Where("id = ?", 1).
 		Updates(map[string]any{
 			"job_status":         st.Status,

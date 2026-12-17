@@ -97,7 +97,7 @@ export default function McpQuickConnect() {
         <Reveal>
           <div className="obs-connect-intro">
             复制下面任意一条命令到终端执行，agent 就能直接读写本记忆库（<code className="obs-code">memory_add</code> /{' '}
-            <code className="obs-code">memory_search</code> 等 7 个工具）。
+            <code className="obs-code">memory_search</code> 等 8 个工具）。
           </div>
 
           {!loaded ? (

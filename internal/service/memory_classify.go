@@ -36,6 +36,11 @@ type ClassifierLLM interface {
 	Classify(ctx context.Context, ch *model.Channel, modelName, system, user string) (string, error)
 }
 
+// AutoLinkRefresher 命名空间归属变化后的自动关系重算（由 MemoryService 实现）。
+type AutoLinkRefresher interface {
+	RefreshAutoLinksForNamespaces(ctx context.Context, namespaces ...string) error
+}
+
 // MemoryClassifyOptions 分类任务运行参数。
 type MemoryClassifyOptions struct {
 	// BatchSize 单次调用送分类的记忆条数（0 = 默认 20）。
@@ -52,6 +57,7 @@ type MemoryClassifier struct {
 	settings   repository.MemorySettingsRepository
 	channels   repository.ChannelRepository
 	llm        ClassifierLLM
+	autoLinks  AutoLinkRefresher
 	opts       MemoryClassifyOptions
 	now        func() time.Time
 
@@ -65,6 +71,7 @@ func NewMemoryClassifier(
 	settings repository.MemorySettingsRepository,
 	channels repository.ChannelRepository,
 	llm ClassifierLLM,
+	autoLinks AutoLinkRefresher,
 	opts MemoryClassifyOptions,
 ) *MemoryClassifier {
 	if opts.BatchSize <= 0 {
@@ -75,7 +82,7 @@ func NewMemoryClassifier(
 	}
 	return &MemoryClassifier{
 		memories: memories, namespaces: namespaces, settings: settings, channels: channels,
-		llm: llm, opts: opts, now: time.Now,
+		llm: llm, autoLinks: autoLinks, opts: opts, now: time.Now,
 	}
 }
 
@@ -168,6 +175,19 @@ func (s *MemoryClassifier) run(ctx context.Context) (*repository.MemoryJobStatus
 		return &st, runErr
 	}
 	job := repository.MemoryJobStatus{Status: model.MemoryJobRunning, StartedAt: &start}
+	touchedNamespaces := map[string]bool{}
+	defer func() {
+		if s.autoLinks == nil || len(touchedNamespaces) == 0 {
+			return
+		}
+		namespaces := make([]string, 0, len(touchedNamespaces))
+		for ns := range touchedNamespaces {
+			namespaces = append(namespaces, ns)
+		}
+		if err := s.autoLinks.RefreshAutoLinksForNamespaces(ctx, namespaces...); err != nil {
+			logger.L("memory-classify").Warn("分类后重算自动关系失败", logger.Err(err), "namespaces", namespaces)
+		}
+	}()
 
 	// 分类模型配置（控制台 → 记忆库 → 分类设置）。
 	cfg, err := s.settings.Get(ctx)
@@ -228,7 +248,10 @@ func (s *MemoryClassifier) run(ctx context.Context) (*repository.MemoryJobStatus
 		if err != nil {
 			return finish(job, "分类结果解析失败: "+err.Error(), errs.Wrap(errs.CodeInternal, "分类结果解析失败", err))
 		}
-		assigned, created, applyErr := s.applyClassify(ctx, out, items)
+		assigned, created, touched, applyErr := s.applyClassify(ctx, out, items)
+		for _, ns := range touched {
+			touchedNamespaces[ns] = true
+		}
 		job.Done += n
 		job.Assigned += assigned
 		job.NewNamespaces += created
@@ -241,8 +264,12 @@ func (s *MemoryClassifier) run(ctx context.Context) (*repository.MemoryJobStatus
 		}
 	}
 
-	return finish(job,
-		fmt.Sprintf("已处理 %d 条，归入命名空间 %d 条，新建命名空间 %d 个", job.Done, job.Assigned, job.NewNamespaces), nil)
+	msg := fmt.Sprintf("已处理 %d 条，归入命名空间 %d 条，新建命名空间 %d 个", job.Done, job.Assigned, job.NewNamespaces)
+	if len(pending) > 0 {
+		msg = fmt.Sprintf("已处理 %d 条，归入命名空间 %d 条，新建命名空间 %d 个；达到单轮批次上限（%d 批），剩余 %d 条未分类，可再次触发",
+			job.Done, job.Assigned, job.NewNamespaces, s.opts.MaxBatches, len(pending))
+	}
+	return finish(job, msg, nil)
 }
 
 // classifyAssignment 单条记忆的归属结论。
@@ -327,7 +354,7 @@ func parseClassifyOutput(raw string) (*classifyOutput, error) {
 // applyClassify 落库：把 assignments 里的记忆归入命名空间（source=llm）。
 // new_namespaces 的建议只有被 assignments 实际引用时才创建（避免空壳命名空间），
 // 描述随首条归类写入。只改命名空间字段，不动正文。返回归类数与新建命名空间数。
-func (s *MemoryClassifier) applyClassify(ctx context.Context, out *classifyOutput, items []model.Memory) (int, int, error) {
+func (s *MemoryClassifier) applyClassify(ctx context.Context, out *classifyOutput, items []model.Memory) (int, int, []string, error) {
 	batch := make(map[int64]model.Memory, len(items))
 	for _, m := range items {
 		batch[m.ID] = m
@@ -343,6 +370,7 @@ func (s *MemoryClassifier) applyClassify(ctx context.Context, out *classifyOutpu
 
 	assigned, created := 0, 0
 	createdNames := make(map[string]bool, len(wantDesc))
+	touched := make(map[string]bool)
 	for _, a := range out.Assignments {
 		name := strings.TrimSpace(a.Namespace)
 		if !validClassifyNamespace(name) {
@@ -352,9 +380,16 @@ func (s *MemoryClassifier) applyClassify(ctx context.Context, out *classifyOutpu
 		if !ok {
 			continue // 不属于本批次的 id：忽略
 		}
+		if m.ContentHash != "" {
+			if dup, err := s.memories.GetByHash(ctx, m.ContentHash, name); err == nil && dup.ID != m.ID {
+				continue // 目标命名空间已有同内容活跃记忆，跳过归类
+			} else if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return assigned, created, nil, errs.Wrap(errs.CodeInternal, "检查目标命名空间重复记忆失败", err)
+			}
+		}
 		isNew, err := s.namespaces.Ensure(ctx, name, wantDesc[name], string(model.MemorySourceSystem))
 		if err != nil {
-			return assigned, created, errs.Wrap(errs.CodeInternal, "创建命名空间失败", err)
+			return assigned, created, nil, errs.Wrap(errs.CodeInternal, "创建命名空间失败", err)
 		}
 		if isNew && !createdNames[name] {
 			created++
@@ -363,17 +398,20 @@ func (s *MemoryClassifier) applyClassify(ctx context.Context, out *classifyOutpu
 		m.Namespace = name
 		m.NamespaceSource = model.NamespaceSourceLLM
 		if err := s.memories.Update(ctx, &m); err != nil {
-			return assigned, created, errs.Wrap(errs.CodeInternal, "归类落库失败", err)
+			return assigned, created, nil, errs.Wrap(errs.CodeInternal, "归类落库失败", err)
 		}
 		assigned++
+		touched[name] = true
+		touched[""] = true
 	}
-	return assigned, created, nil
+	namespaces := make([]string, 0, len(touched))
+	for ns := range touched {
+		namespaces = append(namespaces, ns)
+	}
+	return assigned, created, namespaces, nil
 }
 
-// validClassifyNamespace 分类产出的命名空间名合法性（"none" 为未分类过滤保留值）。
+// validClassifyNamespace 分类产出的命名空间名合法性（none/all 为过滤保留值）。
 func validClassifyNamespace(name string) bool {
-	if name == "" || name == "none" {
-		return false
-	}
-	return len([]rune(name)) <= model.MemoryNamespaceMaxRunes
+	return name != "" && validateNamespaceName(name) == nil
 }

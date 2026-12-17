@@ -3,6 +3,8 @@ package service_test
 import (
 	"context"
 	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -187,15 +189,57 @@ func TestMemorySearchDegradeAndRank(t *testing.T) {
 func TestMemorySearchLooseFallback(t *testing.T) {
 	svc, _, _, _ := newMemoryEnv(t)
 	addMemory(t, svc, "支付回调 需要使用 幂等 处理", "pay")
-	addMemory(t, svc, "支付回调 需要签名校验", "pay")
+	strong := addMemory(t, svc, "支付回调 需要签名校验", "pay")
 
-	// 需要 AND 全部命中：只有第一条同时含「幂等」与「签名校验」→ 严格 0 命中，宽松命中。
+	// 严格 AND 0 命中后走 OR 降级，但必须命中强词组「签名校验」；
+	// 只命中 2 字泛词「幂等」的记忆应被过滤掉。
 	res, err := svc.Search(context.Background(), service.MemoryQuery{Q: "幂等 签名校验", Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Mode != "fts_loose" || res.Count != 2 {
-		t.Fatalf("宽松降级: mode=%s count=%d", res.Mode, res.Count)
+	if res.Mode != "fts_loose" || res.Count != 1 || res.Items[0].ID != strong.Memory.ID {
+		t.Fatalf("宽松降级应只保留强关键词命中: mode=%s count=%d", res.Mode, res.Count)
+	}
+}
+
+// 回归：多词查询里某个泛词命中大量无关记忆时，不能靠 OR 把它们全部召回。
+func TestMemorySearchLooseFiltersWeakOnlyMatches(t *testing.T) {
+	svc, _, _, _ := newMemoryEnv(t)
+	ctx := context.Background()
+
+	addMemory(t, svc, "x-admin 管理后台：实现完成，包含用户角色菜单等模块", "x-admin")
+	addMemory(t, svc, "Diligent 学习记录平台：实现五段复盘统计", "diligent")
+	res, err := svc.Search(ctx, service.MemoryQuery{Q: "XTokenMemory 实现", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Count != 0 {
+		t.Fatalf("只有弱词组「实现」命中时不应召回: count=%d items=%+v", res.Count, res.Items)
+	}
+
+	// 命中强关键词（ASCII 技术词）但缺弱词时，仍允许 OR 召回相关主题。
+	relevant := addMemory(t, svc, "XTokenMemory 是 XTokenHub 的长期记忆服务", "xtokenhub")
+	res, err = svc.Search(ctx, service.MemoryQuery{Q: "XTokenMemory 实现", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Mode != "fts_loose" || res.Count != 1 || res.Items[0].ID != relevant.Memory.ID {
+		t.Fatalf("强关键词命中应保留: mode=%s count=%d items=%+v", res.Mode, res.Count, res.Items)
+	}
+}
+
+// 全由短泛词组成的多词查询不做 OR 降级，避免单字/两字词跨主题乱召回。
+func TestMemorySearchLooseAllWeakGroupsNoFallback(t *testing.T) {
+	svc, _, _, _ := newMemoryEnv(t)
+	addMemory(t, svc, "缓存 命中率 策略", "ops")
+	addMemory(t, svc, "幂等 处理 方案", "pay")
+
+	res, err := svc.Search(context.Background(), service.MemoryQuery{Q: "缓存 幂等", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Count != 0 {
+		t.Fatalf("全弱词组查询不应 OR 召回: count=%d items=%+v", res.Count, res.Items)
 	}
 }
 
@@ -424,10 +468,10 @@ func TestMemoryLinksAndGraph(t *testing.T) {
 		t.Fatalf("命名空间过滤后节点数 = %d", len(g.Nodes))
 	}
 
-	if err := svc.RemoveLink(ctx, link.ID); err != nil {
+	if err := svc.RemoveLink(ctx, a.ID, link.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.RemoveLink(ctx, link.ID); err == nil {
+	if err := svc.RemoveLink(ctx, a.ID, link.ID); err == nil {
 		t.Fatal("重复删除应报错")
 	}
 }
@@ -498,5 +542,205 @@ func TestMemoryClassifyConfig(t *testing.T) {
 	}
 	if err := svc.UpdateClassifyConfig(ctx, 1, ""); err == nil {
 		t.Fatal("缺模型应报错")
+	}
+}
+
+// 重复写入不能吞掉本次请求里的 supersedes / links。
+func TestMemoryDuplicateAddAppliesRelations(t *testing.T) {
+	svc, _, _, links := newMemoryEnv(t)
+	ctx := context.Background()
+
+	existing := addMemory(t, svc, "重复内容：网关默认开启压缩。", "design").Memory
+	old := addMemory(t, svc, "旧结论：网关默认不压缩。", "design").Memory
+	other := addMemory(t, svc, "相关主题：响应体压缩算法对比。", "design").Memory
+
+	dup := addMemory(t, svc, "  重复内容：网关默认开启压缩。 ", "design", func(in *service.MemoryAddInput) {
+		in.Supersedes = []int64{old.ID}
+		in.Links = []service.MemoryLinkInput{{ToID: other.ID, Relation: "derived_from", Note: "补充"}}
+	})
+	if !dup.Duplicated || dup.Memory.ID != existing.ID {
+		t.Fatalf("应命中重复记忆: %+v", dup)
+	}
+	gotOld, _ := svc.Get(ctx, old.ID)
+	if gotOld.Status != model.MemoryStatusSuperseded || gotOld.SupersededBy != existing.ID {
+		t.Fatalf("重复写入的 supersedes 未翻旧条状态: %+v", gotOld)
+	}
+	var hasDerived bool
+	for _, l := range mustLinks(t, links, existing.ID) {
+		if l.Relation == model.MemoryLinkSupersedes && l.ToID == old.ID {
+			hasDerived = true
+		}
+	}
+	if !hasDerived {
+		t.Fatalf("重复写入的 supersedes 未建边: %+v", mustLinks(t, links, existing.ID))
+	}
+	var hasLink bool
+	for _, l := range mustLinks(t, links, existing.ID) {
+		if l.Relation == model.MemoryLinkDerivedFrom && l.ToID == other.ID {
+			hasLink = true
+		}
+	}
+	if !hasLink {
+		t.Fatalf("重复写入的 links 未建边: %+v", mustLinks(t, links, existing.ID))
+	}
+}
+
+// memory_link(relation=supersedes) 与顶层 supersedes 语义一致：建边并翻转旧条状态。
+func TestMemoryAddLinkSupersedesFlipsStatus(t *testing.T) {
+	svc, _, _, links := newMemoryEnv(t)
+	ctx := context.Background()
+
+	old := addMemory(t, svc, "旧结论：缓存永不过期。", "cache").Memory
+	neu := addMemory(t, svc, "新结论：缓存 TTL 为 1 小时。", "cache").Memory
+	link, err := svc.AddLink(ctx, neu.ID, old.ID, "supersedes", "推翻旧结论", "agent-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if link.Relation != model.MemoryLinkSupersedes {
+		t.Fatalf("relation = %s", link.Relation)
+	}
+	got, _ := svc.Get(ctx, old.ID)
+	if got.Status != model.MemoryStatusSuperseded || got.SupersededBy != neu.ID {
+		t.Fatalf("旧记忆状态未翻转: %+v", got)
+	}
+	if len(mustLinks(t, links, neu.ID)) != 1 {
+		t.Fatalf("关系边数量异常: %+v", mustLinks(t, links, neu.ID))
+	}
+
+	// 非 active 的替代者必须被拒绝。
+	archived := string(model.MemoryStatusArchived)
+	if _, err := svc.Update(ctx, neu.ID, service.MemoryUpdateInput{Status: &archived}); err != nil {
+		t.Fatal(err)
+	}
+	another := addMemory(t, svc, "另一条记忆", "cache").Memory
+	if _, err := svc.AddLink(ctx, neu.ID, another.ID, "supersedes", "", "agent-a"); err == nil {
+		t.Fatal("archived 替代者应报错")
+	}
+}
+
+// 删边必须校验边确实连着路径中的记忆。
+func TestMemoryRemoveLinkOwnership(t *testing.T) {
+	svc, _, _, links := newMemoryEnv(t)
+	ctx := context.Background()
+
+	a := addMemory(t, svc, "节点 A", "design").Memory
+	b := addMemory(t, svc, "节点 B", "design").Memory
+	c := addMemory(t, svc, "节点 C", "design").Memory
+	link, err := svc.AddLink(ctx, a.ID, b.ID, "related", "", "agent-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RemoveLink(ctx, c.ID, link.ID); err == nil || errs.From(err).Code != errs.CodeNotFound {
+		t.Fatalf("用无关记忆删边应 NotFound: %v", err)
+	}
+	if len(mustLinks(t, links, a.ID)) != 1 {
+		t.Fatal("无关删除不应影响已有边")
+	}
+	if err := svc.RemoveLink(ctx, a.ID, link.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 正文超过 4000 字时，尾部关键词也必须进入 FTS 索引。
+func TestMemoryLongContentFTS(t *testing.T) {
+	svc, _, _, _ := newMemoryEnv(t)
+	ctx := context.Background()
+
+	content := strings.Repeat("部署流程与发布记录。", 600) + "\n尾部独有标记 zebracornx"
+	if len([]rune(content)) <= 4000 {
+		t.Fatalf("测试正文长度不足: %d", len([]rune(content)))
+	}
+	added := addMemory(t, svc, content, "ops").Memory
+	res, err := svc.Search(ctx, service.MemoryQuery{Q: "zebracornx", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Mode != "fts" || len(res.Items) != 1 || res.Items[0].ID != added.ID {
+		t.Fatalf("长文尾部关键词未命中: mode=%s count=%d", res.Mode, len(res.Items))
+	}
+}
+
+// 更新正文/命名空间导致同命名空间内容重复时，必须返回可理解的参数错误。
+func TestMemoryUpdateRejectsDuplicateContent(t *testing.T) {
+	svc, memories, _, _ := newMemoryEnv(t)
+	ctx := context.Background()
+
+	a := addMemory(t, svc, "唯一内容 A", "design").Memory
+	b := addMemory(t, svc, "唯一内容 B", "design").Memory
+	content := a.Content
+	if _, err := svc.Update(ctx, b.ID, service.MemoryUpdateInput{Content: &content}); err == nil || errs.From(err).Code != errs.CodeInvalidParams {
+		t.Fatalf("更新为重复内容应报参数错误: %v", err)
+	}
+	// 移入已有同内容记忆的命名空间也应被拦截。
+	c := addMemory(t, svc, "唯一内容 A", "other").Memory
+	ns := "design"
+	if _, err := svc.Update(ctx, c.ID, service.MemoryUpdateInput{Namespace: &ns}); err == nil || errs.From(err).Code != errs.CodeInvalidParams {
+		t.Fatalf("移入重复命名空间应报参数错误: %v", err)
+	}
+	got, _ := memories.Get(ctx, b.ID)
+	if got.Content != "唯一内容 B" {
+		t.Fatalf("失败更新不应改动正文: %+v", got)
+	}
+}
+
+// 并发写入同命名空间同内容时，事务 + 唯一索引保证只落一条活跃记忆。
+func TestMemoryConcurrentAddDedupe(t *testing.T) {
+	svc, memories, _, _ := newMemoryEnv(t)
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	results := make([]*service.MemoryAddResult, 2)
+	errsCh := make([]error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx], errsCh[idx] = svc.Add(ctx, service.MemoryAddInput{
+				Content: "并发写入去重内容", Namespace: "design",
+				Source: string(model.MemorySourceAPI), CreatedBy: "agent-a",
+			})
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errsCh {
+		if err != nil {
+			t.Fatalf("并发写入 %d 失败: %v", i, err)
+		}
+	}
+	if results[0].Memory.ID != results[1].Memory.ID {
+		t.Fatalf("并发写入应返回同一记忆: %d vs %d", results[0].Memory.ID, results[1].Memory.ID)
+	}
+	if results[0].Duplicated == results[1].Duplicated {
+		t.Fatalf("应恰好一次新建、一次重复: %+v / %+v", results[0], results[1])
+	}
+	items, total, err := memories.List(ctx, repository.MemoryFilter{Namespace: "design"}, "", 0, 10)
+	if err != nil || total != 1 || len(items) != 1 {
+		t.Fatalf("活跃记忆应只有 1 条: total=%d len=%d err=%v", total, len(items), err)
+	}
+}
+
+// 跨命名空间允许同内容；把它们批量移动或合并到同一命名空间时必须拦截，不能撞唯一索引。
+func TestMemoryNamespaceMoveRejectsDuplicateContent(t *testing.T) {
+	svc, memories, _, _ := newMemoryEnv(t)
+	ctx := context.Background()
+
+	inA := addMemory(t, svc, "跨命名空间同内容", "a").Memory
+	inB := addMemory(t, svc, "跨命名空间同内容", "b").Memory
+	if inA.ID == inB.ID {
+		t.Fatal("不同命名空间不应去重")
+	}
+	if _, err := svc.BatchMoveNamespace(ctx, []int64{inB.ID}, "a"); err == nil || errs.From(err).Code != errs.CodeInvalidParams {
+		t.Fatalf("批量移动到同内容命名空间应报参数错误: %v", err)
+	}
+	got, _ := memories.Get(ctx, inB.ID)
+	if got.Namespace != "b" {
+		t.Fatalf("失败迁移不应改动命名空间: %+v", got)
+	}
+	if _, err := svc.MergeNamespaces(ctx, "b", "a"); err == nil || errs.From(err).Code != errs.CodeInvalidParams {
+		t.Fatalf("合并到同内容命名空间应报参数错误: %v", err)
+	}
+	got, _ = memories.Get(ctx, inB.ID)
+	if got.Namespace != "b" {
+		t.Fatalf("失败合并不应改动命名空间: %+v", got)
 	}
 }

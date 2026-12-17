@@ -53,8 +53,8 @@ func Normalize(s string) string {
 // 输出重叠 bigram。索引侧与查询侧共用同一结果。
 func Tokens(s string) []string {
 	var out []string
-	for _, g := range groups(Normalize(s)) {
-		out = append(out, g...)
+	for _, g := range parseGroups(Normalize(s), false) {
+		out = append(out, g.Tokens...)
 	}
 	return out
 }
@@ -72,23 +72,58 @@ type Match struct {
 	Loose  string
 }
 
+// QueryGroup 查询语义组：ASCII 单词一组，CJK 连续段一组（组内为重叠 bigram）。
+type QueryGroup struct {
+	// Phrase 归一化后的原始词组，用于判断候选正文是否真正包含该短语。
+	Phrase string
+	// Tokens FTS 短语 token（ASCII 单词或 CJK bigram 序列）。
+	Tokens []string
+	// Strong 是否具备足够区分度：ASCII 词长度 ≥3，或 CJK 连续段 ≥3 字。
+	Strong bool
+}
+
+// QueryGroups 解析查询词组（组数与单组 token 上限与 BuildMatch 一致）。
+func QueryGroups(q string) []QueryGroup {
+	gs := parseGroups(Normalize(q), true)
+	if len(gs) > maxGroups {
+		gs = gs[:maxGroups]
+	}
+	return gs
+}
+
+// MatchQueryGroups 计算候选文本命中的查询组数与是否命中强词组。
+// normalizedText 为 Normalize 后的标题+正文+标签，tokenSet 为对应 Tokens 的集合。
+func MatchQueryGroups(groups []QueryGroup, normalizedText string, tokenSet map[string]struct{}) (int, bool) {
+	matched, strong := 0, false
+	for _, g := range groups {
+		ok := false
+		if hasCJK(g.Phrase) {
+			ok = strings.Contains(normalizedText, g.Phrase)
+		} else {
+			_, ok = tokenSet[g.Phrase]
+		}
+		if !ok {
+			continue
+		}
+		matched++
+		if g.Strong {
+			strong = true
+		}
+	}
+	return matched, strong
+}
+
 // BuildMatch 把查询切分为 FTS5 MATCH 表达式；token 一律引号转义，
 // 避免模型传入的标点/引号触发 FTS5 语法错误或注入查询语法。
 func BuildMatch(q string) Match {
-	gs := groups(Normalize(q))
+	gs := QueryGroups(q)
 	if len(gs) == 0 {
 		return Match{}
-	}
-	if len(gs) > maxGroups {
-		gs = gs[:maxGroups]
 	}
 	strict := make([]string, 0, len(gs))
 	loose := make([]string, 0, len(gs))
 	for _, g := range gs {
-		if len(g) > maxTokensPerGroup {
-			g = g[:maxTokensPerGroup]
-		}
-		p := quotePhrase(g)
+		p := quotePhrase(g.Tokens)
 		strict = append(strict, p)
 		loose = append(loose, p)
 	}
@@ -221,10 +256,12 @@ func MarkdownTitle(s string, maxRunes int) string {
 	return ""
 }
 
-// groups 把归一化文本切成词组：ASCII 词每个一组；CJK 连续段（≥2 字）按位置
+// parseGroups 把归一化文本切成词组：ASCII 词每个一组；CJK 连续段（≥2 字）按位置
 // 生成重叠 bigram 短语组（组内 token 须相邻，即原文子串）。
-func groups(s string) [][]string {
-	var out [][]string
+// capTokens=true 时按查询上限截断单组（MATCH 与覆盖率判断共用）；
+// 索引侧传 false，避免长段中文只索引前 25 字。
+func parseGroups(s string, capTokens bool) []QueryGroup {
+	var out []QueryGroup
 	var word []rune
 	var cjk []rune
 
@@ -234,16 +271,28 @@ func groups(s string) [][]string {
 			word = word[:0]
 			return
 		}
-		out = append(out, []string{string(word)})
+		phrase := string(word)
+		out = append(out, QueryGroup{
+			Phrase: phrase,
+			Tokens: []string{phrase},
+			Strong: len(word) >= 3,
+		})
 		word = word[:0]
 	}
 	flushCJK := func() {
 		if len(cjk) >= 2 {
+			if capTokens && len(cjk) > maxTokensPerGroup+1 {
+				cjk = cjk[:maxTokensPerGroup+1]
+			}
 			g := make([]string, 0, len(cjk)-1)
 			for i := 0; i+1 < len(cjk); i++ {
 				g = append(g, string(cjk[i:i+2]))
 			}
-			out = append(out, g)
+			out = append(out, QueryGroup{
+				Phrase: string(cjk),
+				Tokens: g,
+				Strong: len(cjk) >= 3,
+			})
 		}
 		cjk = cjk[:0]
 	}
@@ -264,6 +313,16 @@ func groups(s string) [][]string {
 	}
 	flushWord()
 	flushCJK()
+	return out
+}
+
+// groups 返回归一化文本的 token 组（内部辅助）。
+func groups(s string) [][]string {
+	qgs := parseGroups(s, false)
+	out := make([][]string, 0, len(qgs))
+	for _, g := range qgs {
+		out = append(out, g.Tokens)
+	}
 	return out
 }
 

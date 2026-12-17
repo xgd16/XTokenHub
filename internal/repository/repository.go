@@ -358,6 +358,8 @@ type MemoryFilter struct {
 type MemoryHit struct {
 	model.Memory
 	Score float64 `gorm:"column:score" json:"score"`
+	// Coverage 查询词组覆盖率（0~1）；由服务层在 FTS 候选过滤时写入，不参与 SQL 扫描。
+	Coverage float64 `gorm:"-" json:"-"`
 }
 
 // MemoryStats 记忆库总览（控制台统计与命名空间图例用）。

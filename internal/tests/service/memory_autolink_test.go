@@ -195,6 +195,117 @@ func TestMemoryAutoLinkDuplicateNoop(t *testing.T) {
 	}
 }
 
+// 有 system 自动 related 边连接两条记忆（任意方向）。
+func hasSystemEdge(t *testing.T, links interface {
+	ListByMemory(ctx context.Context, id int64) ([]model.MemoryLink, error)
+}, a, b int64) bool {
+	t.Helper()
+	for _, l := range mustLinks(t, links, a) {
+		if l.CreatedBy != string(model.MemorySourceSystem) || l.Relation != model.MemoryLinkRelated {
+			continue
+		}
+		if (l.FromID == a && l.ToID == b) || (l.FromID == b && l.ToID == a) {
+			return true
+		}
+	}
+	return false
+}
+
+// 批量移动命名空间后，自动关系必须按新命名空间重算：旧跨命名空间边回收，新同空间边补建。
+func TestMemoryBatchMoveRefreshesAutoLinks(t *testing.T) {
+	svc, _, _, links := newMemoryEnv(t)
+	ctx := context.Background()
+
+	first := addMemory(t, svc, autoLinkDocA, "ops")
+	second := addMemory(t, svc, autoLinkDocB, "other")
+	if hasSystemEdge(t, links, first.Memory.ID, second.Memory.ID) {
+		t.Fatal("前置：跨命名空间不应有自动边")
+	}
+	if moved, err := svc.BatchMoveNamespace(ctx, []int64{second.Memory.ID}, "ops"); err != nil || moved != 1 {
+		t.Fatalf("批量移动: moved=%d err=%v", moved, err)
+	}
+	if !hasSystemEdge(t, links, first.Memory.ID, second.Memory.ID) {
+		t.Fatal("移入同命名空间后应自动建立 related 边")
+	}
+	if moved, err := svc.BatchMoveNamespace(ctx, []int64{second.Memory.ID}, "misc"); err != nil || moved != 1 {
+		t.Fatalf("再次移动: moved=%d err=%v", moved, err)
+	}
+	if hasSystemEdge(t, links, first.Memory.ID, second.Memory.ID) {
+		t.Fatal("移出命名空间后旧自动边应被回收")
+	}
+}
+
+// 合并命名空间后，两边的高相似记忆应自动建立 related 边。
+func TestMemoryMergeRefreshesAutoLinks(t *testing.T) {
+	svc, _, _, links := newMemoryEnv(t)
+	ctx := context.Background()
+
+	first := addMemory(t, svc, autoLinkDocA, "alpha")
+	second := addMemory(t, svc, autoLinkDocB, "beta")
+	if hasSystemEdge(t, links, first.Memory.ID, second.Memory.ID) {
+		t.Fatal("前置：合并前跨命名空间不应有自动边")
+	}
+	if moved, err := svc.MergeNamespaces(ctx, "beta", "alpha"); err != nil || moved != 1 {
+		t.Fatalf("合并命名空间: moved=%d err=%v", moved, err)
+	}
+	if !hasSystemEdge(t, links, first.Memory.ID, second.Memory.ID) {
+		t.Fatal("合并后应补建 related 边")
+	}
+}
+
+// 删除命名空间后，成员落入未分类池，应与池内旧记忆重算自动关系。
+func TestMemoryDeleteNamespaceRefreshesAutoLinks(t *testing.T) {
+	svc, _, namespaces, links := newMemoryEnv(t)
+	ctx := context.Background()
+
+	first := addMemory(t, svc, autoLinkDocA, "alpha")
+	second := addMemory(t, svc, autoLinkDocB, "")
+	if hasSystemEdge(t, links, first.Memory.ID, second.Memory.ID) {
+		t.Fatal("前置：跨命名空间不应有自动边")
+	}
+	views, err := svc.Namespaces(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var alphaID int64
+	for _, v := range views {
+		if v.Name == "alpha" {
+			alphaID = v.ID
+		}
+	}
+	if alphaID == 0 {
+		t.Fatalf("命名空间 alpha 未创建: %+v", views)
+	}
+	if _, err := namespaces.GetByID(ctx, alphaID); err != nil {
+		t.Fatal(err)
+	}
+	if moved, err := svc.DeleteNamespace(ctx, alphaID); err != nil || moved != 1 {
+		t.Fatalf("删除命名空间: moved=%d err=%v", moved, err)
+	}
+	if !hasSystemEdge(t, links, first.Memory.ID, second.Memory.ID) {
+		t.Fatal("删除命名空间后未分类池应补建 related 边")
+	}
+}
+
+// 内容改动后，其他记忆指向本条的旧自动入边也要重算，避免保留失真关系。
+func TestMemoryUpdateContentRefreshesIncomingAutoLinks(t *testing.T) {
+	svc, _, _, links := newMemoryEnv(t)
+	ctx := context.Background()
+
+	first := addMemory(t, svc, autoLinkDocA, "ops")
+	second := addMemory(t, svc, autoLinkDocB, "ops")
+	if !hasSystemEdge(t, links, first.Memory.ID, second.Memory.ID) {
+		t.Fatal("前置：应已自动建立 related 边")
+	}
+	unrelated := "葡萄酒品鉴：赤霞珠单宁厚重，适合搭配红肉；雷司令偏酸，配海鲜更佳。"
+	if _, err := svc.Update(ctx, first.Memory.ID, service.MemoryUpdateInput{Content: &unrelated}); err != nil {
+		t.Fatal(err)
+	}
+	if hasSystemEdge(t, links, first.Memory.ID, second.Memory.ID) {
+		t.Fatal("正文改无关后旧自动入边应被回收")
+	}
+}
+
 // mustLinks 读取某条记忆的全部边（测试辅助）。
 func mustLinks(t *testing.T, links interface {
 	ListByMemory(ctx context.Context, id int64) ([]model.MemoryLink, error)

@@ -519,3 +519,54 @@ func TestMemoryTagAndImportanceHelpers(t *testing.T) {
 	}
 	_ = fmt.Sprintf("%v", model.AllMemoryKinds)
 }
+
+// 记忆主记录、FTS 与关系边共享事务：回调返回错误时全部回滚。
+func TestMemoryWithinTransactionRollback(t *testing.T) {
+	db := NewTestDB(t)
+	repo, _, links, _ := memoryRepos(t, db)
+	ctx := context.Background()
+	txr, ok := repo.(interface {
+		WithinTransaction(ctx context.Context, fn func(context.Context) error) error
+	})
+	if !ok {
+		t.Fatal("MemoryRepo 应实现 WithinTransaction")
+	}
+	sentinel := errors.New("rollback")
+	err := txr.WithinTransaction(ctx, func(txCtx context.Context) error {
+		a := &model.Memory{
+			Title: "事务 A", Content: "事务回滚关键词 alpha", Namespace: "tx",
+			Kind: model.MemoryKindNote, Importance: 3, Status: model.MemoryStatusActive,
+			Source: model.MemorySourceAPI, ContentHash: "hash-tx-a",
+		}
+		b := &model.Memory{
+			Title: "事务 B", Content: "事务回滚关键词 beta", Namespace: "tx",
+			Kind: model.MemoryKindNote, Importance: 3, Status: model.MemoryStatusActive,
+			Source: model.MemorySourceAPI, ContentHash: "hash-tx-b",
+		}
+		if err := repo.Create(txCtx, a); err != nil {
+			return err
+		}
+		if err := repo.Create(txCtx, b); err != nil {
+			return err
+		}
+		if _, err := links.Add(txCtx, &model.MemoryLink{
+			FromID: a.ID, ToID: b.ID, Relation: model.MemoryLinkRelated, CreatedBy: "system",
+		}); err != nil {
+			return err
+		}
+		return sentinel
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("应返回回调错误, got %v", err)
+	}
+	if hits, err := repo.Search(ctx, textseg.BuildMatch("回滚关键词").Strict, repository.MemoryFilter{}, 10); err != nil || len(hits) != 0 {
+		t.Fatalf("回滚后 FTS 不应有残留: err=%v hits=%+v", err, hits)
+	}
+	items, total, err := repo.List(ctx, repository.MemoryFilter{}, "", 0, 10)
+	if err != nil || total != 0 || len(items) != 0 {
+		t.Fatalf("回滚后记忆不应残留: total=%d items=%+v err=%v", total, items, err)
+	}
+	if n, err := links.Count(ctx); err != nil || n != 0 {
+		t.Fatalf("回滚后边不应残留: n=%d err=%v", n, err)
+	}
+}

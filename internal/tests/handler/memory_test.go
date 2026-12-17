@@ -203,12 +203,52 @@ func TestMemoryLinksAndGraph(t *testing.T) {
 		t.Fatalf("console graph data: %v", gc)
 	}
 
+	// 路径里的记忆必须确实连着这条边。
+	code, env, _ = doJSON(t, srv, "POST", "/memory/v1/memories", map[string]any{
+		"content": "无关节点 C", "namespace": "other",
+	})
+	if code != 200 || env["code"] != float64(0) {
+		t.Fatalf("add c: %d %v", code, env)
+	}
+	otherID := int64(env["data"].(map[string]any)["memory"].(map[string]any)["id"].(float64))
+	code, env, _ = doJSON(t, srv, "DELETE", "/memory/v1/memories/"+itoa(otherID)+"/links/"+itoa(linkID), nil)
+	if code == 200 && env["code"] == float64(0) {
+		t.Fatalf("用无关记忆删边不应成功: %d %v", code, env)
+	}
+
 	code, env, _ = doJSON(t, srv, "DELETE", "/memory/v1/memories/"+itoa(a)+"/links/"+itoa(linkID), nil)
 	if code != 200 || env["code"] != float64(0) {
 		t.Fatalf("unlink: %d %v", code, env)
 	}
 	if code, env, _ = doJSON(t, srv, "GET", "/memory/v1/memories/"+itoa(a), nil); code != 200 {
 		t.Fatalf("get: %d %v", code, env)
+	}
+}
+
+// 创建响应必须带 auto_links（前端用它提示“自动关联 N 条”）。
+func TestMemoryCreateReturnsAutoLinks(t *testing.T) {
+	_, srv := newTestEnv(t)
+	add := func(content string) map[string]any {
+		code, env, _ := doJSON(t, srv, "POST", "/memory/v1/memories", map[string]any{
+			"content": content, "namespace": "ops",
+		})
+		if code != 200 || env["code"] != float64(0) {
+			t.Fatalf("add: %d %v", code, env)
+		}
+		return env["data"].(map[string]any)
+	}
+	first := add("## 部署流程\n\n本机 make build GOOS=linux GOARCH=arm64 交叉编译，scp 二进制与 deploy/install.sh 到目标机 192.168.1.110 后执行 sh install.sh 原子替换并重启 systemd 单元 xtokenhub.service。")
+	if links, ok := first["auto_links"].([]any); !ok || len(links) != 0 {
+		t.Fatalf("首条 auto_links 应为空数组: %v", first["auto_links"])
+	}
+	second := add("## 部署补记\n\n目标机 192.168.1.110 的部署根在 /home/user/code/XTokenHub；重新部署用 make build GOOS=linux GOARCH=arm64 构建，再跑 deploy/install.sh 完成原子替换与 xtokenhub.service 重启。")
+	autoLinks, ok := second["auto_links"].([]any)
+	if !ok || len(autoLinks) != 1 {
+		t.Fatalf("第二条响应应返回 auto_links: %v", second["auto_links"])
+	}
+	link := autoLinks[0].(map[string]any)
+	if link["relation"] != "related" || link["created_by"] != "system" {
+		t.Fatalf("自动边字段异常: %v", link)
 	}
 }
 
@@ -448,7 +488,7 @@ func TestMCPHandshakeAndTools(t *testing.T) {
 	// tools/list
 	code, env = mcp(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
 	tools := env["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 7 {
+	if len(tools) != 8 {
 		t.Fatalf("tools 数量 = %d", len(tools))
 	}
 	names := map[string]bool{}
@@ -458,7 +498,7 @@ func TestMCPHandshakeAndTools(t *testing.T) {
 			t.Fatalf("工具缺少 inputSchema: %v", tool)
 		}
 	}
-	for _, want := range []string{"memory_add", "memory_search", "memory_get", "memory_update", "memory_forget", "memory_link", "memory_namespaces"} {
+	for _, want := range []string{"memory_add", "memory_search", "memory_get", "memory_update", "memory_forget", "memory_link", "memory_supersede", "memory_namespaces"} {
 		if !names[want] {
 			t.Fatalf("缺少工具 %s", want)
 		}
@@ -640,4 +680,105 @@ func TestMCPHandshakeAndTools(t *testing.T) {
 		t.Fatalf("GET 应 405: %v %v", err, resp)
 	}
 	resp.Body.Close()
+}
+
+// MCP 替代链路：memory_link(supersedes)、独立 memory_supersede、重复 memory_add 都要完整生效。
+func TestMCPSupersedeFlows(t *testing.T) {
+	_, srv := newTestEnv(t)
+	mcp := func(body any) (int, map[string]any) {
+		code, env, _ := doJSON(t, srv, "POST", "/mcp", body)
+		return code, env
+	}
+	call := func(id int, name string, args map[string]any) (map[string]any, bool) {
+		code, env := mcp(map[string]any{
+			"jsonrpc": "2.0", "id": id, "method": "tools/call",
+			"params": map[string]any{"name": name, "arguments": args},
+		})
+		if code != 200 {
+			t.Fatalf("%s HTTP=%d", name, code)
+		}
+		res := env["result"].(map[string]any)
+		text := res["content"].([]any)[0].(map[string]any)["text"].(string)
+		isErr, _ := res["isError"].(bool)
+		if isErr {
+			return nil, true
+		}
+		var out map[string]any
+		if err := json.Unmarshal([]byte(text), &out); err != nil {
+			t.Fatalf("%s 返回非法 JSON: %v %s", name, err, text)
+		}
+		return out, false
+	}
+	add := func(id int, content string) int64 {
+		out, isErr := call(id, "memory_add", map[string]any{"content": content, "namespace": "规则"})
+		if isErr {
+			t.Fatalf("memory_add 失败: %s", content)
+		}
+		return int64(out["memory"].(map[string]any)["id"].(float64))
+	}
+	getMemory := func(id int64) map[string]any {
+		out, isErr := call(100+int(id), "memory_get", map[string]any{"id": id})
+		if isErr {
+			t.Fatalf("memory_get %d 失败", id)
+		}
+		return out["memory"].(map[string]any)
+	}
+	hasRelation := func(id int64, rel string, to int64) bool {
+		out, isErr := call(200+int(id), "memory_get", map[string]any{"id": id})
+		if isErr {
+			return false
+		}
+		for _, raw := range out["links"].([]any) {
+			l := raw.(map[string]any)
+			if l["relation"] == rel && int64(l["to_id"].(float64)) == to {
+				return true
+			}
+		}
+		return false
+	}
+
+	a := add(1, "MCP 旧结论 A：连接池固定 4。")
+	b := add(2, "MCP 新结论 B：连接池按 CPU 动态调整。")
+	if _, isErr := call(3, "memory_link", map[string]any{
+		"from_id": b, "to_id": a, "relation": "supersedes", "note": "推翻 A",
+	}); isErr {
+		t.Fatal("memory_link(supersedes) 失败")
+	}
+	gotA := getMemory(a)
+	if gotA["status"] != "superseded" || int64(gotA["superseded_by"].(float64)) != b {
+		t.Fatalf("memory_link(supersedes) 未翻转状态: %v", gotA)
+	}
+	if !hasRelation(b, "supersedes", a) {
+		t.Fatal("memory_link(supersedes) 未建边")
+	}
+
+	c := add(4, "MCP 旧结论 C：缓存不过期。")
+	out, isErr := call(5, "memory_supersede", map[string]any{"old_id": c, "new_id": b})
+	if isErr || int64(out["superseded_by"].(float64)) != b {
+		t.Fatalf("memory_supersede 失败: %v", out)
+	}
+	gotC := getMemory(c)
+	if gotC["status"] != "superseded" || int64(gotC["superseded_by"].(float64)) != b {
+		t.Fatalf("memory_supersede 未翻转状态: %v", gotC)
+	}
+
+	d := add(6, "MCP 旧结论 D：重试次数固定 3。")
+	e := add(7, "MCP 新结论 E：重试次数按错误类型决定。")
+	dupOut, isErr := call(8, "memory_add", map[string]any{
+		"content": "MCP 新结论 E：重试次数按错误类型决定。", "namespace": "规则",
+		"supersedes": []int64{d},
+		"links":      []map[string]any{{"to_id": c, "relation": "conflicts", "note": "互斥"}},
+	})
+	if isErr || dupOut["duplicated"] != true {
+		t.Fatalf("重复 memory_add 应成功且 duplicated: %v", dupOut)
+	}
+	if int64(dupOut["memory"].(map[string]any)["id"].(float64)) != e {
+		t.Fatalf("重复 memory_add 应返回既有 id: %v", dupOut)
+	}
+	if got := getMemory(d); got["status"] != "superseded" || int64(got["superseded_by"].(float64)) != e {
+		t.Fatalf("重复 memory_add 的 supersedes 未翻转 D: %v", got)
+	}
+	if !hasRelation(e, "conflicts", c) || !hasRelation(e, "supersedes", d) {
+		t.Fatalf("重复 memory_add 的显式关系未完整建立: %v", getMemory(e))
+	}
 }

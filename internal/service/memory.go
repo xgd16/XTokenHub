@@ -5,22 +5,25 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"gorm.io/gorm"
 
 	"xtokenhub/internal/model"
 	"xtokenhub/internal/pkg/errs"
+	"xtokenhub/internal/pkg/logger"
 	"xtokenhub/internal/pkg/textseg"
 	"xtokenhub/internal/repository"
 )
 
 // 记忆库边界与排序权重。
 const (
-	// memoryContentMaxBytes 单条记忆正文上限（64KB，防滥用；FTS 只索引前 4000 字）。
+	// memoryContentMaxBytes 单条记忆正文上限（64KB，防滥用）。
 	memoryContentMaxBytes = 64 << 10
 	// memoryListMaxRunes 单次写入/更新的关联项上限（supersedes 与 links 各自）。
 	memoryLinkMaxItems = 16
@@ -36,6 +39,11 @@ const (
 	likePathRelevance = 0.6
 	// searchCandidateCap 送入重排的候选上限（bm25 前 N 与最终 limit 的倍数）。
 	searchCandidateCap = 100
+	// looseCandidateCap OR 降级先多取候选，再做覆盖率过滤。
+	looseCandidateCap = 300
+	// rankCoverageWeight / rankBM25Weight FTS 相关性构成：关键词覆盖率优先，bm25 排同覆盖率内部。
+	rankCoverageWeight = 0.75
+	rankBM25Weight     = 0.25
 )
 
 // MemoryOptions 记忆库运行参数。
@@ -54,6 +62,7 @@ type MemoryService struct {
 	settings   repository.MemorySettingsRepository
 	opts       MemoryOptions
 	now        func() time.Time
+	addMu      sync.Mutex // 串行化同进程 Add，减少 SQLite 并发写冲突（唯一索引负责跨进程兜底）
 }
 
 // NewMemoryService 构造记忆库服务。
@@ -244,6 +253,49 @@ type MemoryClassifyConfig struct {
 
 // ---- 写入 ----
 
+// memoryTxRunner 仓储可选事务能力：MemoryRepo 实现后，写入主记录与关系可在同一个 SQLite 事务内提交。
+type memoryTxRunner interface {
+	WithinTransaction(ctx context.Context, fn func(context.Context) error) error
+}
+
+func (s *MemoryService) withinTx(ctx context.Context, fn func(context.Context) error) error {
+	if tx, ok := s.memories.(memoryTxRunner); ok {
+		return tx.WithinTransaction(ctx, fn)
+	}
+	return fn(ctx)
+}
+
+// isUniqueConstraintErr 判断是否为唯一约束冲突（并发写入同一活跃记忆时由索引兜底）。
+func isUniqueConstraintErr(err error) bool {
+	return err != nil && strings.Contains(strings.ToUpper(err.Error()), "UNIQUE CONSTRAINT")
+}
+
+// applyRelations 为已落库的记忆应用显式 supersede / links。
+// 替代关系走 Supersede（同时翻转旧条状态）；普通 links 走 AddLink（其中 supersedes 也会翻转状态）。
+func (s *MemoryService) applyRelations(ctx context.Context, m *model.Memory, in MemoryAddInput, actor string) (*MemoryAddResult, error) {
+	res := &MemoryAddResult{Memory: m}
+	for _, oldID := range in.Supersedes {
+		if oldID == m.ID {
+			continue
+		}
+		if err := s.Supersede(ctx, oldID, m.ID, actor); err != nil {
+			return nil, err
+		}
+		res.Superseded = append(res.Superseded, oldID)
+	}
+	for _, l := range in.Links {
+		if l.ToID == m.ID {
+			continue
+		}
+		link, err := s.AddLink(ctx, m.ID, l.ToID, l.Relation, l.Note, actor)
+		if err != nil {
+			return nil, err
+		}
+		res.Links = append(res.Links, *link)
+	}
+	return res, nil
+}
+
 // Add 写入一条记忆：校验 → 同命名空间同内容去重 → 落库 → 建 supersede 边与新记忆关联边。
 // 显式指定命名空间时自动创建命名空间注册行。
 func (s *MemoryService) Add(ctx context.Context, in MemoryAddInput) (*MemoryAddResult, error) {
@@ -278,95 +330,127 @@ func (s *MemoryService) Add(ctx context.Context, in MemoryAddInput) (*MemoryAddR
 	if len(in.Links) > memoryLinkMaxItems {
 		return nil, errs.New(errs.CodeInvalidParams, "links 过多（上限 16 条）")
 	}
-	// 关联项前置校验：避免记忆已落库、建边时才发现目标非法而留下半写入。
-	for _, id := range in.Supersedes {
-		if id <= 0 {
-			return nil, errs.New(errs.CodeInvalidParams, "supersedes 含非法 id")
-		}
-		if _, err := s.memories.Get(ctx, id); err != nil {
-			return nil, err
-		}
-	}
-	for _, l := range in.Links {
-		if l.ToID <= 0 {
-			return nil, errs.New(errs.CodeInvalidParams, "links 含非法 to_id")
-		}
-		if _, err := normalizeRelation(l.Relation); err != nil {
-			return nil, err
-		}
-		if _, err := s.memories.Get(ctx, l.ToID); err != nil {
-			return nil, err
-		}
-	}
-
 	source := sourceOf(in.Source)
 	hash := memoryContentHash(content)
-	// 去重：同命名空间内内容一致的活跃记忆直接返回。
-	if existing, err := s.memories.GetByHash(ctx, hash, ns); err == nil {
-		if existing.Status == model.MemoryStatusActive {
-			return &MemoryAddResult{Memory: existing, Duplicated: true}, nil
-		}
-	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, errs.Wrap(errs.CodeInternal, "查询重复记忆失败", err)
-	}
-
-	// 显式归属：命名空间不存在则自动建（来源 = 写入来源）。
-	nsSource := model.NamespaceSourceNone
-	if ns != "" {
-		if _, err := s.namespaces.Ensure(ctx, ns, "", source); err != nil {
-			return nil, err
-		}
-		if source == string(model.MemorySourceConsole) {
-			nsSource = model.NamespaceSourceManual
-		} else {
-			nsSource = model.NamespaceSourceExplicit
-		}
-	}
-
-	m := &model.Memory{
-		Title:           title,
-		Content:         content,
-		Namespace:       ns,
-		NamespaceSource: nsSource,
-		Kind:            kind,
-		Importance:      model.ClampImportance(defaultInt(in.Importance, 3)),
-		Pinned:          in.Pinned,
-		Status:          model.MemoryStatusActive,
-		ExpiresAt:       in.ExpiresAt,
-		Source:          model.MemorySource(source),
-		CreatedBy:       strings.TrimSpace(in.CreatedBy),
-		SourceSession:   textseg.Clip(strings.TrimSpace(in.SourceSession), 128),
-		SourceRef:       textseg.Clip(strings.TrimSpace(in.SourceRef), 256),
-		ContentHash:     hash,
-	}
-	m.SetTags(tags)
-	if err := s.memories.Create(ctx, m); err != nil {
-		return nil, errs.Wrap(errs.CodeInternal, "写入记忆失败", err)
-	}
-
-	res := &MemoryAddResult{Memory: m}
-	actor := m.CreatedBy
+	actor := strings.TrimSpace(in.CreatedBy)
 	if actor == "" {
 		actor = source
 	}
-	for _, oldID := range in.Supersedes {
-		if oldID == m.ID {
-			continue
+
+	var res *MemoryAddResult
+	var created *model.Memory
+	err = func() error {
+		s.addMu.Lock()
+		defer s.addMu.Unlock()
+		return s.withinTx(ctx, func(txCtx context.Context) error {
+			// 关联项目标校验放在事务内：避免记忆已落库、建边时才发现目标非法。
+			for _, id := range in.Supersedes {
+				if id <= 0 {
+					return errs.New(errs.CodeInvalidParams, "supersedes 含非法 id")
+				}
+				if _, err := s.memories.Get(txCtx, id); err != nil {
+					return err
+				}
+			}
+			for _, l := range in.Links {
+				if l.ToID <= 0 {
+					return errs.New(errs.CodeInvalidParams, "links 含非法 to_id")
+				}
+				if _, err := normalizeRelation(l.Relation); err != nil {
+					return err
+				}
+				if _, err := s.memories.Get(txCtx, l.ToID); err != nil {
+					return err
+				}
+			}
+
+			// 去重：同命名空间内内容一致的活跃记忆复用既有行，但仍应用本次传入的关系。
+			if existing, err := s.memories.GetByHash(txCtx, hash, ns); err == nil {
+				if existing.Status == model.MemoryStatusActive {
+					dup, err := s.applyRelations(txCtx, existing, in, actor)
+					if err != nil {
+						return err
+					}
+					dup.Duplicated = true
+					res = dup
+					return nil
+				}
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return errs.Wrap(errs.CodeInternal, "查询重复记忆失败", err)
+			}
+
+			// 显式归属：命名空间不存在则自动建（来源 = 写入来源）。
+			nsSource := model.NamespaceSourceNone
+			if ns != "" {
+				if _, err := s.namespaces.Ensure(txCtx, ns, "", source); err != nil {
+					return err
+				}
+				if source == string(model.MemorySourceConsole) {
+					nsSource = model.NamespaceSourceManual
+				} else {
+					nsSource = model.NamespaceSourceExplicit
+				}
+			}
+
+			m := &model.Memory{
+				Title:           title,
+				Content:         content,
+				Namespace:       ns,
+				NamespaceSource: nsSource,
+				Kind:            kind,
+				Importance:      model.ClampImportance(defaultInt(in.Importance, 3)),
+				Pinned:          in.Pinned,
+				Status:          model.MemoryStatusActive,
+				ExpiresAt:       in.ExpiresAt,
+				Source:          model.MemorySource(source),
+				CreatedBy:       strings.TrimSpace(in.CreatedBy),
+				SourceSession:   textseg.Clip(strings.TrimSpace(in.SourceSession), 128),
+				SourceRef:       textseg.Clip(strings.TrimSpace(in.SourceRef), 256),
+				ContentHash:     hash,
+			}
+			m.SetTags(tags)
+			if err := s.memories.Create(txCtx, m); err != nil {
+				if isUniqueConstraintErr(err) {
+					return err
+				}
+				return errs.Wrap(errs.CodeInternal, "写入记忆失败", err)
+			}
+			applied, err := s.applyRelations(txCtx, m, in, actor)
+			if err != nil {
+				return err
+			}
+			res = applied
+			created = m
+			return nil
+		})
+	}()
+	if err != nil {
+		// 并发写入撞唯一索引时，事务已回滚；重新读取获胜行并应用关系，返回 duplicated。
+		if isUniqueConstraintErr(err) {
+			existing, getErr := s.memories.GetByHash(ctx, hash, ns)
+			if getErr == nil && existing.Status == model.MemoryStatusActive {
+				var dup *MemoryAddResult
+				txErr := s.withinTx(ctx, func(txCtx context.Context) error {
+					var applyErr error
+					dup, applyErr = s.applyRelations(txCtx, existing, in, actor)
+					if applyErr != nil {
+						return applyErr
+					}
+					dup.Duplicated = true
+					return nil
+				})
+				if txErr == nil {
+					return dup, nil
+				}
+				return nil, txErr
+			}
 		}
-		if err := s.Supersede(ctx, oldID, m.ID, actor); err != nil {
-			return nil, err
-		}
-		res.Superseded = append(res.Superseded, oldID)
-	}
-	for _, l := range in.Links {
-		link, err := s.AddLink(ctx, m.ID, l.ToID, l.Relation, l.Note, actor)
-		if err != nil {
-			return nil, err
-		}
-		res.Links = append(res.Links, *link)
+		return nil, err
 	}
 	// 自动关联：同命名空间内按内容相似度维护 related 出边（幂等，失败不影响写入）。
-	res.AutoLinks = s.autoLink(ctx, m)
+	if created != nil && !res.Duplicated {
+		res.AutoLinks = s.autoLink(ctx, created)
+	}
 	return res, nil
 }
 
@@ -446,12 +530,28 @@ func (s *MemoryService) Update(ctx context.Context, id int64, in MemoryUpdateInp
 	} else if in.ExpiresAt != nil {
 		m.ExpiresAt = in.ExpiresAt
 	}
+	// 活跃记忆更新后不得与同命名空间其他活跃记忆内容重复（唯一索引兜底）。
+	if m.Status == model.MemoryStatusActive && m.ContentHash != "" {
+		if existing, err := s.memories.GetByHash(ctx, m.ContentHash, m.Namespace); err == nil {
+			if existing.ID != m.ID {
+				return nil, errs.New(errs.CodeInvalidParams, "同命名空间已存在相同内容的记忆")
+			}
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, errs.Wrap(errs.CodeInternal, "查询重复记忆失败", err)
+		}
+	}
 	if err := s.memories.Update(ctx, m); err != nil {
+		if isUniqueConstraintErr(err) {
+			return nil, errs.New(errs.CodeInvalidParams, "同命名空间已存在相同内容的记忆")
+		}
 		return nil, errs.Wrap(errs.CodeInternal, "更新记忆失败", err)
 	}
-	if m.Title != oldTitle || m.ContentHash != oldHash || m.Namespace != oldNS {
-		// 只回收/重建 system 自动边，显式关系不受影响。
-		s.refreshAutoLinks(ctx, m)
+	if m.Namespace != oldNS {
+		// 命名空间变更会影响新旧两个池：重建两边的 system 自动边（显式关系不受影响）。
+		s.refreshAutoLinksForNamespaces(ctx, oldNS, m.Namespace)
+	} else if m.Title != oldTitle || m.ContentHash != oldHash {
+		// 内容/标题变化：重建自身出边，并回收可能已失真的入边（其他记忆 → 本条）。
+		s.refreshAutoLinksWithIncoming(ctx, m)
 	}
 	return m, nil
 }
@@ -483,20 +583,30 @@ func (s *MemoryService) Supersede(ctx context.Context, oldID, newID int64, actor
 	if err != nil {
 		return err
 	}
+	return s.withinTx(ctx, func(txCtx context.Context) error {
+		if err := s.ensureSupersede(txCtx, old, neu); err != nil {
+			return err
+		}
+		_, err := s.links.Add(txCtx, &model.MemoryLink{
+			FromID: newID, ToID: oldID, Relation: model.MemoryLinkSupersedes, CreatedBy: actor,
+		})
+		return err
+	})
+}
+
+// ensureSupersede 校验替代者有效，并把仍为 active 的旧记忆标为 superseded。
+func (s *MemoryService) ensureSupersede(ctx context.Context, old, neu *model.Memory) error {
 	if neu.Status != model.MemoryStatusActive {
 		return errs.New(errs.CodeInvalidParams, "替代者必须处于 active 状态")
 	}
 	if old.Status == model.MemoryStatusActive {
 		old.Status = model.MemoryStatusSuperseded
-		old.SupersededBy = newID
+		old.SupersededBy = neu.ID
 		if err := s.memories.Update(ctx, old); err != nil {
 			return errs.Wrap(errs.CodeInternal, "标记被替代失败", err)
 		}
 	}
-	_, err = s.links.Add(ctx, &model.MemoryLink{
-		FromID: newID, ToID: oldID, Relation: model.MemoryLinkSupersedes, CreatedBy: actor,
-	})
-	return err
+	return nil
 }
 
 // ---- 读取 ----
@@ -530,6 +640,7 @@ func (s *MemoryService) Search(ctx context.Context, q MemoryQuery) (*MemorySearc
 		res.Mode = "list"
 	default:
 		match := textseg.BuildMatch(keyword)
+		queryGroups := textseg.QueryGroups(keyword)
 		var hits []repository.MemoryHit
 		mode := "fts"
 		if match.Strict != "" {
@@ -537,12 +648,20 @@ func (s *MemoryService) Search(ctx context.Context, q MemoryQuery) (*MemorySearc
 			if err != nil {
 				return nil, errs.Wrap(errs.CodeInternal, "全文检索失败", err)
 			}
+			for i := range hits {
+				hits[i].Coverage = 1
+			}
 			if len(hits) == 0 && match.Loose != match.Strict {
-				hits, err = s.memories.Search(ctx, match.Loose, f, searchCandidateCap)
-				if err != nil {
-					return nil, errs.Wrap(errs.CodeInternal, "全文检索失败", err)
+				looseHits, searchErr := s.memories.Search(ctx, match.Loose, f, looseCandidateCap)
+				if searchErr != nil {
+					return nil, errs.Wrap(errs.CodeInternal, "全文检索失败", searchErr)
 				}
-				mode = "fts_loose"
+				// OR 只用于找候选：必须命中强关键词且达到覆盖率门槛，避免单个泛词召回无关记忆。
+				filtered := filterLooseHits(looseHits, queryGroups)
+				if len(filtered) > 0 {
+					hits = filtered
+					mode = "fts_loose"
+				}
 			}
 		}
 		if len(hits) == 0 {
@@ -641,7 +760,7 @@ func (s *MemoryService) Links(ctx context.Context, id int64) ([]model.MemoryLink
 	return s.links.ListByMemory(ctx, id)
 }
 
-// AddLink 建边（幂等）。
+// AddLink 建边（幂等）。relation=supersedes 时同时把 to 标为被 from 替代。
 func (s *MemoryService) AddLink(ctx context.Context, fromID, toID int64, relation, note, actor string) (*model.MemoryLink, error) {
 	if fromID == toID {
 		return nil, errs.New(errs.CodeInvalidParams, "不能与自己建边")
@@ -650,21 +769,46 @@ func (s *MemoryService) AddLink(ctx context.Context, fromID, toID int64, relatio
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.memories.Get(ctx, fromID); err != nil {
+	from, err := s.memories.Get(ctx, fromID)
+	if err != nil {
 		return nil, err
 	}
-	if _, err := s.memories.Get(ctx, toID); err != nil {
+	to, err := s.memories.Get(ctx, toID)
+	if err != nil {
 		return nil, err
 	}
-	return s.links.Add(ctx, &model.MemoryLink{
-		FromID: fromID, ToID: toID, Relation: rel,
-		Note: textseg.Clip(strings.TrimSpace(note), 512), CreatedBy: actor,
+	var link *model.MemoryLink
+	err = s.withinTx(ctx, func(txCtx context.Context) error {
+		if rel == model.MemoryLinkSupersedes {
+			if err := s.ensureSupersede(txCtx, to, from); err != nil {
+				return err
+			}
+		}
+		var addErr error
+		link, addErr = s.links.Add(txCtx, &model.MemoryLink{
+			FromID: fromID, ToID: toID, Relation: rel,
+			Note: textseg.Clip(strings.TrimSpace(note), 512), CreatedBy: actor,
+		})
+		return addErr
 	})
+	return link, err
 }
 
-// RemoveLink 删除一条边。
-func (s *MemoryService) RemoveLink(ctx context.Context, linkID int64) error {
-	return s.links.Delete(ctx, linkID)
+// RemoveLink 删除 memoryID 名下的一条边（边必须确实连接该记忆）。
+func (s *MemoryService) RemoveLink(ctx context.Context, memoryID, linkID int64) error {
+	if _, err := s.memories.Get(ctx, memoryID); err != nil {
+		return err
+	}
+	links, err := s.links.ListByMemory(ctx, memoryID)
+	if err != nil {
+		return err
+	}
+	for _, l := range links {
+		if l.ID == linkID {
+			return s.links.Delete(ctx, linkID)
+		}
+	}
+	return errs.New(errs.CodeNotFound, "关系不存在")
 }
 
 // ---- 命名空间 ----
@@ -738,12 +882,61 @@ func (s *MemoryService) RenameNamespace(ctx context.Context, from, to string) (i
 
 // MergeNamespaces 把 from 并入 to。
 func (s *MemoryService) MergeNamespaces(ctx context.Context, from, to string) (int64, error) {
-	return s.namespaces.Merge(ctx, strings.TrimSpace(from), strings.TrimSpace(to))
+	from, to = strings.TrimSpace(from), strings.TrimSpace(to)
+	// 合并会让两边活跃记忆进入同一命名空间；若内容哈希重复会撞唯一索引，先给出明确错误。
+	if from != "" && to != "" && from != to {
+		f := repository.MemoryFilter{
+			Namespace: from, Status: string(model.MemoryStatusActive),
+		}
+		for offset := 0; ; offset += autoLinkRebuildPage {
+			items, total, err := s.memories.List(ctx, f, "updated", offset, autoLinkRebuildPage)
+			if err != nil {
+				return 0, errs.Wrap(errs.CodeInternal, "读取待合并记忆失败", err)
+			}
+			for _, m := range items {
+				if m.ContentHash == "" {
+					continue
+				}
+				dup, err := s.memories.GetByHash(ctx, m.ContentHash, to)
+				if err == nil && dup.ID != m.ID {
+					return 0, errs.New(errs.CodeInvalidParams,
+						fmt.Sprintf("合并失败：两个命名空间存在相同内容的活跃记忆 #%d / #%d，请先处理重复项", m.ID, dup.ID))
+				}
+				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+					return 0, errs.Wrap(errs.CodeInternal, "检查合并冲突失败", err)
+				}
+			}
+			if len(items) == 0 || int64(offset+len(items)) >= total {
+				break
+			}
+		}
+	}
+	moved, err := s.namespaces.Merge(ctx, from, to)
+	if err != nil {
+		return moved, err
+	}
+	// 合并后两边记忆成为同命名空间，重算目标命名空间的自动关系。
+	if refreshErr := s.RefreshAutoLinksForNamespaces(ctx, to); refreshErr != nil {
+		logger.L("memory-autolink").Warn("合并命名空间后重算自动关系失败", logger.Err(refreshErr), "namespace", to)
+	}
+	return moved, nil
 }
 
 // DeleteNamespace 删除命名空间，其记忆回落未分类（可被一键分类重新归置）。
 func (s *MemoryService) DeleteNamespace(ctx context.Context, id int64) (int64, error) {
-	return s.namespaces.Delete(ctx, id)
+	ns, err := s.namespaces.GetByID(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	moved, err := s.namespaces.Delete(ctx, id)
+	if err != nil {
+		return moved, err
+	}
+	// 原命名空间成员落入未分类池，重算未分类的自动关系。
+	if refreshErr := s.RefreshAutoLinksForNamespaces(ctx, ""); refreshErr != nil {
+		logger.L("memory-autolink").Warn("删除命名空间后重算自动关系失败", logger.Err(refreshErr), "namespace", ns.Name)
+	}
+	return moved, nil
 }
 
 // BatchMoveNamespace 批量移动记忆到指定命名空间（"" = 移回未分类）。
@@ -761,28 +954,54 @@ func (s *MemoryService) BatchMoveNamespace(ctx context.Context, ids []int64, nam
 		}
 	}
 	var moved int64
-	for _, id := range ids {
-		m, err := s.memories.Get(ctx, id)
-		if err != nil {
-			if errs.From(err).Code == errs.CodeNotFound {
+	affected := make([]string, 0, 2)
+	seenNS := map[string]bool{}
+	err := s.withinTx(ctx, func(txCtx context.Context) error {
+		for _, id := range ids {
+			m, err := s.memories.Get(txCtx, id)
+			if err != nil {
+				if errs.From(err).Code == errs.CodeNotFound {
+					continue
+				}
+				return err
+			}
+			if m.Namespace == ns {
 				continue
 			}
-			return moved, err
+			if ns != "" && m.ContentHash != "" {
+				if dup, err := s.memories.GetByHash(txCtx, m.ContentHash, ns); err == nil && dup.ID != m.ID {
+					return errs.New(errs.CodeInvalidParams,
+						fmt.Sprintf("目标命名空间已存在相同内容的记忆 #%d", dup.ID))
+				} else if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+					return errs.Wrap(errs.CodeInternal, "查询目标命名空间重复记忆失败", err)
+				}
+			}
+			if !seenNS[m.Namespace] {
+				seenNS[m.Namespace] = true
+				affected = append(affected, m.Namespace)
+			}
+			if !seenNS[ns] {
+				seenNS[ns] = true
+				affected = append(affected, ns)
+			}
+			m.Namespace = ns
+			if ns == "" {
+				m.NamespaceSource = model.NamespaceSourceNone
+			} else {
+				m.NamespaceSource = model.NamespaceSourceManual
+			}
+			if err := s.memories.Update(txCtx, m); err != nil {
+				return errs.Wrap(errs.CodeInternal, "批量移动失败", err)
+			}
+			moved++
 		}
-		if m.Namespace == ns {
-			continue
-		}
-		m.Namespace = ns
-		if ns == "" {
-			m.NamespaceSource = model.NamespaceSourceNone
-		} else {
-			m.NamespaceSource = model.NamespaceSourceManual
-		}
-		if err := s.memories.Update(ctx, m); err != nil {
-			return moved, errs.Wrap(errs.CodeInternal, "批量移动失败", err)
-		}
-		moved++
+		return nil
+	})
+	if err != nil {
+		return 0, err
 	}
+	// 旧/新命名空间两侧都要重算自动关系，避免残留跨命名空间自动边。
+	s.refreshAutoLinksForNamespaces(ctx, affected...)
 	return moved, nil
 }
 
@@ -884,6 +1103,48 @@ func (s *MemoryService) clampLimit(limit int) int {
 	return limit
 }
 
+// filterLooseHits 过滤 OR 降级候选：查询里必须有强词组（ASCII ≥3 字符 / CJK ≥3 字），
+// 候选至少要命中一个强词组并达到最低词组覆盖率；全由短泛词组成的查询不做 OR 降级。
+func filterLooseHits(hits []repository.MemoryHit, groups []textseg.QueryGroup) []repository.MemoryHit {
+	n := len(groups)
+	if n < 2 {
+		return nil
+	}
+	hasStrong := false
+	for _, g := range groups {
+		if g.Strong {
+			hasStrong = true
+			break
+		}
+	}
+	if !hasStrong {
+		return nil
+	}
+	minMatched := 1
+	if n >= 3 {
+		minMatched = (n + 1) / 2 // ceil(n/2)
+		if minMatched < 2 {
+			minMatched = 2
+		}
+	}
+	out := make([]repository.MemoryHit, 0, len(hits))
+	for i := range hits {
+		h := hits[i]
+		raw := h.Title + "\n" + h.Content + "\n" + h.Tags
+		tokens := make(map[string]struct{}, 128)
+		for _, t := range textseg.Tokens(raw) {
+			tokens[t] = struct{}{}
+		}
+		matched, strong := textseg.MatchQueryGroups(groups, textseg.Normalize(raw), tokens)
+		if matched < minMatched || !strong {
+			continue
+		}
+		h.Coverage = float64(matched) / float64(n)
+		out = append(out, h)
+	}
+	return out
+}
+
 // rank 综合重排：相关性 + 时间衰减 + 重要度 + 访问强化 + 置顶加成。
 func (s *MemoryService) rank(hits []repository.MemoryHit) []MemoryHitResult {
 	if len(hits) == 0 {
@@ -903,11 +1164,19 @@ func (s *MemoryService) rank(hits []repository.MemoryHit) []MemoryHitResult {
 	span := maxScore - minScore
 	out := make([]MemoryHitResult, 0, len(hits))
 	for _, h := range hits {
+		bm25Rel := 0.0
+		switch {
+		case span > 0:
+			bm25Rel = (maxScore - h.Score) / span
+		case minScore != 0:
+			bm25Rel = 1 // 只有一条候选或完全同分：视为同等相关
+		}
 		rel := likePathRelevance
-		if span > 0 {
-			rel = (maxScore - h.Score) / span
-		} else if minScore != 0 {
-			rel = 1 // 只有一条候选或完全同分：视为同等相关
+		switch {
+		case h.Coverage > 0:
+			rel = rankCoverageWeight*h.Coverage + rankBM25Weight*bm25Rel
+		case span > 0 || minScore != 0:
+			rel = bm25Rel
 		}
 		score := rankWeightRelevance*rel +
 			rankWeightRecency*recencyDecay(h.Memory, now) +

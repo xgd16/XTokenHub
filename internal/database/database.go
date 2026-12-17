@@ -2,6 +2,7 @@
 package database
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"xtokenhub/internal/config"
 	"xtokenhub/internal/model"
 	"xtokenhub/internal/pkg/logger"
+	"xtokenhub/internal/repository"
 )
 
 const (
@@ -25,6 +27,8 @@ const (
 	pageCacheKiB = -16000
 	// mmapBytes 内存映射窗口，省去读路径的页拷贝。
 	mmapBytes = 134217728 // 128MB
+	// memoryFTSVersion 记忆全文索引结构版本：2 = 正文全量索引（旧版只索引前 4000 字）。
+	memoryFTSVersion = 2
 )
 
 // Open 建立数据库连接（path 为 ":memory:" 时用于测试）。
@@ -132,6 +136,9 @@ func Migrate(db *gorm.DB) error {
 	if err := ensureMemoryFTS(db); err != nil {
 		return err
 	}
+	if err := ensureMemoryConstraints(db); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -154,6 +161,53 @@ func ensureMemoryFTS(db *gorm.DB) error {
 	)`).Error
 	if err != nil {
 		return fmt.Errorf("创建 memories_fts: %w", err)
+	}
+	if err := db.Exec(`CREATE TABLE IF NOT EXISTS memory_fts_meta (
+		id INTEGER PRIMARY KEY CHECK (id = 1),
+		version INTEGER NOT NULL DEFAULT 0
+	)`).Error; err != nil {
+		return fmt.Errorf("创建 memory_fts_meta: %w", err)
+	}
+	if err := db.Exec(`INSERT OR IGNORE INTO memory_fts_meta(id, version) VALUES (1, 0)`).Error; err != nil {
+		return fmt.Errorf("初始化 memory_fts_meta: %w", err)
+	}
+	var version int
+	if err := db.Raw(`SELECT version FROM memory_fts_meta WHERE id = 1`).Scan(&version).Error; err != nil {
+		return fmt.Errorf("读取 memory_fts_meta: %w", err)
+	}
+	if version < memoryFTSVersion {
+		n, err := repository.NewMemoryRepository(db).RebuildFTS(context.Background())
+		if err != nil {
+			return fmt.Errorf("重建 memories_fts: %w", err)
+		}
+		if err := db.Exec(`UPDATE memory_fts_meta SET version = ? WHERE id = 1`, memoryFTSVersion).Error; err != nil {
+			return fmt.Errorf("更新 memory_fts_meta: %w", err)
+		}
+		logger.L("database").Info("记忆全文索引已重建", "version", memoryFTSVersion, "rows", n)
+	}
+	return nil
+}
+
+// ensureMemoryConstraints 先收敛历史重复活跃记忆，再建部分唯一索引，兜住并发写入去重。
+// 重复项只标记 archived（不删数据，可在控制台追溯），保留同命名空间同哈希的最早一条。
+func ensureMemoryConstraints(db *gorm.DB) error {
+	res := db.Exec(`UPDATE memories SET status = 'archived'
+		WHERE status = 'active' AND content_hash <> ''
+		  AND id NOT IN (
+			SELECT MIN(id) FROM memories
+			WHERE status = 'active' AND content_hash <> ''
+			GROUP BY namespace, content_hash
+		  )`)
+	if res.Error != nil {
+		return fmt.Errorf("收敛重复记忆: %w", res.Error)
+	}
+	if res.RowsAffected > 0 {
+		logger.L("database").Warn("发现同命名空间重复活跃记忆，已归档多余项", "archived", res.RowsAffected)
+	}
+	if err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_active_ns_hash
+		ON memories(namespace, content_hash)
+		WHERE status = 'active' AND content_hash <> ''`).Error; err != nil {
+		return fmt.Errorf("创建记忆去重唯一索引: %w", err)
 	}
 	return nil
 }

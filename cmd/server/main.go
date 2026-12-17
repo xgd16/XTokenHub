@@ -261,6 +261,7 @@ func main() {
 	}
 	memoryClassifier := service.NewMemoryClassifier(memoryRepo, memoryNsRepo, memorySettingsRepo, chRepo,
 		provider.NewChannelClassifier(time.Duration(cfg.Memory.ClassifierTimeoutSeconds)*time.Second),
+		memorySvc,
 		service.MemoryClassifyOptions{BatchSize: cfg.Memory.ClassifierBatchSize})
 	// 分类任务不跨重启续跑：把上轮卡在 running 的状态标记为失败，避免按钮永远「进行中」
 	if err := memoryClassifier.ResetStale(context.Background()); err != nil {

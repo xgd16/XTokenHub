@@ -138,11 +138,16 @@ func (h *Handler) Add(c *gin.Context) {
 		resp.Fail(c, err)
 		return
 	}
+	autoLinks := res.AutoLinks
+	if autoLinks == nil {
+		autoLinks = []model.MemoryLink{}
+	}
 	resp.OK(c, gin.H{
 		"memory":     res.Memory,
 		"duplicated": res.Duplicated,
 		"superseded": res.Superseded,
 		"links":      res.Links,
+		"auto_links": autoLinks,
 	})
 }
 
@@ -280,13 +285,12 @@ func (h *Handler) RemoveLink(c *gin.Context) {
 	if !ok {
 		return
 	}
-	_ = id
 	linkID, err := strconv.ParseInt(c.Param("linkId"), 10, 64)
 	if err != nil || linkID <= 0 {
 		resp.Fail(c, errs.New(errs.CodeInvalidParams, "非法 linkId"))
 		return
 	}
-	if err := h.svc.RemoveLink(c.Request.Context(), linkID); err != nil {
+	if err := h.svc.RemoveLink(c.Request.Context(), id, linkID); err != nil {
 		resp.Fail(c, err)
 		return
 	}

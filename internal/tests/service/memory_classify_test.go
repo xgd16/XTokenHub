@@ -53,8 +53,10 @@ func (s *stubClassifier) lastPrompt() string {
 // classifyEnv 分类任务装配：内存库 + 渠道 + 设置 + 桩 LLM。
 type classifyEnv struct {
 	svc        *service.MemoryClassifier
+	memSvc     *service.MemoryService
 	memories   repository.MemoryRepository
 	namespaces repository.MemoryNamespaceRepository
+	links      repository.MemoryLinkRepository
 	settings   repository.MemorySettingsRepository
 	channels   repository.ChannelRepository
 	llm        *stubClassifier
@@ -63,13 +65,16 @@ type classifyEnv struct {
 func newClassifyEnv(t *testing.T) *classifyEnv {
 	t.Helper()
 	db := testutil.NewMemoryDB(t)
+	links := repository.NewMemoryLinkRepository(db)
 	env := &classifyEnv{
 		memories:   repository.NewMemoryRepository(db),
 		namespaces: repository.NewMemoryNamespaceRepository(db),
+		links:      links,
 		settings:   repository.NewMemorySettingsRepository(db),
 		channels:   repository.NewChannelRepository(db),
 		llm:        &stubClassifier{},
 	}
+	env.memSvc = service.NewMemoryService(env.memories, env.namespaces, env.links, env.settings, service.MemoryOptions{})
 	ctx := context.Background()
 	if err := env.settings.Save(ctx, &model.MemorySettings{ID: 1}); err != nil {
 		t.Fatalf("播种设置行: %v", err)
@@ -82,7 +87,7 @@ func newClassifyEnv(t *testing.T) *classifyEnv {
 		t.Fatalf("创建渠道: %v", err)
 	}
 	env.svc = service.NewMemoryClassifier(env.memories, env.namespaces, env.settings, env.channels,
-		env.llm, service.MemoryClassifyOptions{})
+		env.llm, env.memSvc, service.MemoryClassifyOptions{})
 	return env
 }
 
@@ -297,5 +302,116 @@ func TestClassifyExistingNamespaceReuse(t *testing.T) {
 	st, err := env.svc.Run(ctx)
 	if err != nil || st.Assigned != 1 || st.NewNamespaces != 0 {
 		t.Fatalf("复用命名空间: %+v err=%v", st, err)
+	}
+}
+
+// 分类改变命名空间后必须重算自动关系，不能残留跨命名空间 system 边。
+func TestClassifyRefreshesAutoLinks(t *testing.T) {
+	env := newClassifyEnv(t)
+	ctx := context.Background()
+	env.configure(t, 1, "mimo-v2")
+
+	first, err := env.memSvc.Add(ctx, service.MemoryAddInput{
+		Content: autoLinkDocA, Source: string(model.MemorySourceAPI), CreatedBy: "agent-a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := env.memSvc.Add(ctx, service.MemoryAddInput{
+		Content: autoLinkDocB, Source: string(model.MemorySourceAPI), CreatedBy: "agent-a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasSystemEdge(t, env.links, first.Memory.ID, second.Memory.ID) {
+		t.Fatal("前置：未分类池内两条相似记忆应自动建边")
+	}
+	env.llm.fn = func(string, string) (string, error) {
+		return fmt.Sprintf(`{"assignments":[{"id":%d,"namespace":"部署运维"}]}`, first.Memory.ID), nil
+	}
+	if st, err := env.svc.Run(ctx); err != nil || st.Assigned != 1 {
+		t.Fatalf("分类失败: %+v err=%v", st, err)
+	}
+	if hasSystemEdge(t, env.links, first.Memory.ID, second.Memory.ID) {
+		t.Fatal("分类到不同命名空间后旧自动边应被回收")
+	}
+}
+
+// 达到单轮批次上限时不能静默 done：消息要写明剩余未分类数量。
+func TestClassifyMaxBatchesReportsRemaining(t *testing.T) {
+	env := newClassifyEnv(t)
+	env.seedUncategorized(t, 2)
+	env.configure(t, 1, "mimo-v2")
+	env.llm.fn = func(string, string) (string, error) { return `{"assignments":[]}`, nil }
+	svc := service.NewMemoryClassifier(env.memories, env.namespaces, env.settings, env.channels,
+		env.llm, env.memSvc, service.MemoryClassifyOptions{BatchSize: 1, MaxBatches: 1})
+
+	st, err := svc.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Status != model.MemoryJobDone || st.Total != 2 || st.Done != 1 {
+		t.Fatalf("进度异常: %+v", st)
+	}
+	if !strings.Contains(st.Message, "批次上限") || !strings.Contains(st.Message, "剩余 1") {
+		t.Fatalf("批次上限提示缺失: %q", st.Message)
+	}
+}
+
+// 分类不能把过滤保留值 all 当命名空间。
+func TestClassifyRejectsReservedAll(t *testing.T) {
+	env := newClassifyEnv(t)
+	ids := env.seedUncategorized(t, 1)
+	env.configure(t, 1, "mimo-v2")
+	env.llm.fn = func(string, string) (string, error) {
+		return fmt.Sprintf(`{"assignments":[{"id":%d,"namespace":"all"}]}`, ids[0]), nil
+	}
+	st, err := env.svc.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Assigned != 0 || st.NewNamespaces != 0 {
+		t.Fatalf("all 不应被归类: %+v", st)
+	}
+	got, _ := env.memories.Get(context.Background(), ids[0])
+	if got.Namespace != "" {
+		t.Fatalf("记忆仍应未分类: %+v", got)
+	}
+	if _, err := env.namespaces.GetByName(context.Background(), "all"); err == nil {
+		t.Fatal("不应创建 all 命名空间")
+	}
+}
+
+// 归类目标命名空间已有同内容活跃记忆时跳过，不撞唯一索引。
+func TestClassifySkipsDuplicateContentInTarget(t *testing.T) {
+	env := newClassifyEnv(t)
+	ctx := context.Background()
+	env.configure(t, 1, "mimo-v2")
+
+	existing, err := env.memSvc.Add(ctx, service.MemoryAddInput{
+		Content: "同内容记忆", Namespace: "目标", Source: string(model.MemorySourceAPI), CreatedBy: "agent-a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := env.memSvc.Add(ctx, service.MemoryAddInput{
+		Content: "同内容记忆", Source: string(model.MemorySourceAPI), CreatedBy: "agent-a",
+	})
+	if err != nil || pending.Memory.ID == existing.Memory.ID {
+		t.Fatalf("不同命名空间应允许同内容: %v %+v", err, pending)
+	}
+	env.llm.fn = func(string, string) (string, error) {
+		return fmt.Sprintf(`{"assignments":[{"id":%d,"namespace":"目标"}]}`, pending.Memory.ID), nil
+	}
+	st, err := env.svc.Run(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Assigned != 0 {
+		t.Fatalf("同内容目标应跳过: %+v", st)
+	}
+	got, _ := env.memories.Get(ctx, pending.Memory.ID)
+	if got.Namespace != "" {
+		t.Fatalf("跳过条目应保持未分类: %+v", got)
 	}
 }

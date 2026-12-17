@@ -202,6 +202,64 @@ func (s *MemoryService) refreshAutoLinks(ctx context.Context, m *model.Memory) [
 	return s.autoLink(ctx, m)
 }
 
+// refreshAutoLinksWithIncoming 内容/标题变化时重算本条自动出边，并刷新仍指向本条的
+// 其他记忆出边（入边可能因正文变化失真，重算后保持则保留、不相关则回收）。
+func (s *MemoryService) refreshAutoLinksWithIncoming(ctx context.Context, m *model.Memory) {
+	s.refreshAutoLinks(ctx, m)
+	links, err := s.links.ListByMemory(ctx, m.ID)
+	if err != nil {
+		logger.L("memory-autolink").Warn("读取入边失败", logger.Err(err), "id", m.ID)
+		return
+	}
+	for _, l := range links {
+		if l.CreatedBy != autoLinkActor || l.ToID != m.ID || l.FromID == m.ID {
+			continue
+		}
+		peer, err := s.memories.Get(ctx, l.FromID)
+		if err != nil || peer.Status != model.MemoryStatusActive {
+			continue
+		}
+		s.refreshAutoLinks(ctx, peer)
+	}
+}
+
+// RefreshAutoLinksForNamespaces 重算指定命名空间（"" 表示未分类）内全部活跃记忆的自动关系。
+func (s *MemoryService) RefreshAutoLinksForNamespaces(ctx context.Context, namespaces ...string) error {
+	seen := make(map[string]bool, len(namespaces))
+	for _, ns := range namespaces {
+		if seen[ns] {
+			continue
+		}
+		seen[ns] = true
+		f := repository.MemoryFilter{Status: string(model.MemoryStatusActive)}
+		if ns == "" {
+			f.Uncategorized = true
+		} else {
+			f.Namespace = ns
+		}
+		for offset := 0; ; offset += autoLinkRebuildPage {
+			items, total, err := s.memories.List(ctx, f, "updated", offset, autoLinkRebuildPage)
+			if err != nil {
+				return errs.Wrap(errs.CodeInternal, "读取命名空间记忆失败", err)
+			}
+			for i := range items {
+				s.refreshAutoLinks(ctx, &items[i])
+			}
+			if len(items) == 0 || int64(offset+len(items)) >= total {
+				break
+			}
+		}
+	}
+	return nil
+}
+
+// refreshAutoLinksForNamespaces 忽略刷新错误的后台调用版本（主操作已成功时只记警告）。
+func (s *MemoryService) refreshAutoLinksForNamespaces(ctx context.Context, namespaces ...string) {
+	if err := s.RefreshAutoLinksForNamespaces(ctx, namespaces...); err != nil {
+		logger.L("memory-autolink").Warn("重算命名空间自动关系失败", logger.Err(err), "namespaces", namespaces)
+	}
+}
+
 // RebuildAutoLinks 全库重算自动关系（控制台「重算关系」）：逐条刷新出边，返回统计。
 func (s *MemoryService) RebuildAutoLinks(ctx context.Context) (*AutoLinkRebuildResult, error) {
 	res := &AutoLinkRebuildResult{}

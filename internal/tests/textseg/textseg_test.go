@@ -81,6 +81,43 @@ func TestBuildMatch(t *testing.T) {
 	}
 }
 
+func TestQueryGroupsAndMatch(t *testing.T) {
+	gs := textseg.QueryGroups("XTokenMemory 实现")
+	if len(gs) != 2 {
+		t.Fatalf("应为 2 组, got %+v", gs)
+	}
+	if gs[0].Phrase != "xtokenmemory" || !gs[0].Strong {
+		t.Fatalf("ASCII 技术词应识别为强词组: %+v", gs[0])
+	}
+	if gs[1].Phrase != "实现" || gs[1].Strong {
+		t.Fatalf("两字中文应识别为弱词组: %+v", gs[1])
+	}
+	long := textseg.QueryGroups("数据库连接池")
+	if len(long) != 1 || !long[0].Strong || len(long[0].Tokens) != 5 {
+		t.Fatalf("三字以上中文应识别为强词组: %+v", long)
+	}
+
+	raw := "x-admin 管理后台：实现完成"
+	set := make(map[string]struct{})
+	for _, tok := range textseg.Tokens(raw) {
+		set[tok] = struct{}{}
+	}
+	matched, strong := textseg.MatchQueryGroups(gs, textseg.Normalize(raw), set)
+	if matched != 1 || strong {
+		t.Fatalf("只命中弱词实现: matched=%d strong=%v", matched, strong)
+	}
+
+	raw = "XTokenMemory 实现说明"
+	set = make(map[string]struct{})
+	for _, tok := range textseg.Tokens(raw) {
+		set[tok] = struct{}{}
+	}
+	matched, strong = textseg.MatchQueryGroups(gs, textseg.Normalize(raw), set)
+	if matched != 2 || !strong {
+		t.Fatalf("应命中强词+弱词: matched=%d strong=%v", matched, strong)
+	}
+}
+
 func TestLikeNeedle(t *testing.T) {
 	tests := []struct {
 		name string

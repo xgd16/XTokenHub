@@ -77,6 +77,54 @@ func TestMigrateClearsLegacyRequestSnapshots(t *testing.T) {
 	}
 }
 
+// 历史重复活跃记忆迁移时收敛为一条 active，其余归档；并建立部分唯一索引兜住并发写入。
+func TestMigrateMemoryDedupeIndex(t *testing.T) {
+	db, err := database.Open(&config.DatabaseConfig{Path: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AutoMigrate(&model.Memory{}); err != nil {
+		t.Fatal(err)
+	}
+	base := model.Memory{
+		Title: "重复", Content: "重复内容", Namespace: "ns", Kind: model.MemoryKindNote,
+		Importance: 3, Status: model.MemoryStatusActive, Source: model.MemorySourceAPI,
+		ContentHash: "same-hash",
+	}
+	first, second := base, base
+	if err := db.Create(&first).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&second).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Migrate(db); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	var rows []model.Memory
+	if err := db.Order("id ASC").Find(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].Status != model.MemoryStatusActive || rows[1].Status != model.MemoryStatusArchived {
+		t.Fatalf("重复活跃记忆收敛异常: %+v", rows)
+	}
+	var version int
+	if err := db.Raw(`SELECT version FROM memory_fts_meta WHERE id = 1`).Scan(&version).Error; err != nil || version != 2 {
+		t.Fatalf("FTS 版本 = %d err=%v", version, err)
+	}
+	// 再次插入同命名空间同哈希 active 必须被唯一索引拦住。
+	third := base
+	if err := db.Create(&third).Error; err == nil || !strings.Contains(strings.ToUpper(err.Error()), "UNIQUE") {
+		t.Fatalf("重复 active 应触发唯一约束: %v", err)
+	}
+	// 不同命名空间仍允许同内容。
+	other := base
+	other.Namespace = "other"
+	if err := db.Create(&other).Error; err != nil {
+		t.Fatalf("不同命名空间应允许同内容: %v", err)
+	}
+}
+
 func TestOpenFileDB(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sub", "t.db")
 	cfg := &config.DatabaseConfig{Path: path}
