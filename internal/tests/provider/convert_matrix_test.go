@@ -289,8 +289,27 @@ const upstreamAnthropicResp = `{"id":"msg_1","type":"message","role":"assistant"
 	`"stop_reason":"max_tokens",` +
 	`"usage":{"input_tokens":33,"output_tokens":8,"cache_creation_input_tokens":4,"cache_read_input_tokens":11}}`
 
-func assertClientResponseShape(t *testing.T, in model.Protocol, m map[string]any, wantText, wantID string, u provider.Usage, finish string) {
+// expectedClientUsage 按客户端协议口径计算转换后的 usage。
+func expectedClientUsage(client, upstream model.Protocol, u provider.Usage) provider.Usage {
+	if client == upstream {
+		return u.Normalize()
+	}
+	out := u
+	if upstream != model.ProtocolMessages && client == model.ProtocolMessages {
+		out.PromptTokens -= out.CachedTokens + out.CacheWriteTokens
+		if out.PromptTokens < 0 {
+			out.PromptTokens = 0
+		}
+	} else if upstream == model.ProtocolMessages && client != model.ProtocolMessages {
+		out.PromptTokens += out.CachedTokens + out.CacheWriteTokens
+	}
+	out.TotalTokens = out.PromptTokens + out.CompletionTokens
+	return out
+}
+
+func assertClientResponseShape(t *testing.T, in, up model.Protocol, m map[string]any, wantText, wantID string, u provider.Usage, finish string) {
 	t.Helper()
+	cu := expectedClientUsage(in, up, u)
 	if m["model"] != "client-model" {
 		t.Errorf("[%s] 模型名应为客户端模型: %v", in, m["model"])
 	}
@@ -312,13 +331,17 @@ func assertClientResponseShape(t *testing.T, in model.Protocol, m map[string]any
 			t.Errorf("[chat] message: %v", msg)
 		}
 		usage := toMap(t, m["usage"])
-		if usage["prompt_tokens"] != float64(u.PromptTokens) ||
-			usage["completion_tokens"] != float64(u.CompletionTokens) ||
-			usage["total_tokens"] != float64(u.TotalTokens) {
+		if usage["prompt_tokens"] != float64(cu.PromptTokens) ||
+			usage["completion_tokens"] != float64(cu.CompletionTokens) ||
+			usage["total_tokens"] != float64(cu.TotalTokens) {
 			t.Errorf("[chat] usage: %v", usage)
 		}
-		if got := toMap(t, usage["prompt_tokens_details"])["cached_tokens"]; got != float64(u.CachedTokens) {
+		details := toMap(t, usage["prompt_tokens_details"])
+		if got := details["cached_tokens"]; got != float64(cu.CachedTokens) {
 			t.Errorf("[chat] cached_tokens: %v", got)
+		}
+		if got := details["cache_write_tokens"]; got != float64(cu.CacheWriteTokens) {
+			t.Errorf("[chat] cache_write_tokens: %v", got)
 		}
 	case model.ProtocolMessages:
 		if m["type"] != "message" || m["role"] != "assistant" || m["id"] != wantID {
@@ -336,10 +359,10 @@ func assertClientResponseShape(t *testing.T, in model.Protocol, m map[string]any
 			t.Errorf("[messages] stop_reason: %v", m["stop_reason"])
 		}
 		usage := toMap(t, m["usage"])
-		if usage["input_tokens"] != float64(u.PromptTokens) ||
-			usage["output_tokens"] != float64(u.CompletionTokens) ||
-			usage["cache_creation_input_tokens"] != float64(u.CacheWriteTokens) ||
-			usage["cache_read_input_tokens"] != float64(u.CachedTokens) {
+		if usage["input_tokens"] != float64(cu.PromptTokens) ||
+			usage["output_tokens"] != float64(cu.CompletionTokens) ||
+			usage["cache_creation_input_tokens"] != float64(cu.CacheWriteTokens) ||
+			usage["cache_read_input_tokens"] != float64(cu.CachedTokens) {
 			t.Errorf("[messages] usage: %v", usage)
 		}
 	case model.ProtocolResponses:
@@ -365,12 +388,12 @@ func assertClientResponseShape(t *testing.T, in model.Protocol, m map[string]any
 			t.Errorf("[responses] output_text: %v", part)
 		}
 		usage := toMap(t, m["usage"])
-		if usage["input_tokens"] != float64(u.PromptTokens) ||
-			usage["output_tokens"] != float64(u.CompletionTokens) ||
-			usage["total_tokens"] != float64(u.TotalTokens) {
+		if usage["input_tokens"] != float64(cu.PromptTokens) ||
+			usage["output_tokens"] != float64(cu.CompletionTokens) ||
+			usage["total_tokens"] != float64(cu.TotalTokens) {
 			t.Errorf("[responses] usage: %v", usage)
 		}
-		if got := toMap(t, usage["input_tokens_details"])["cached_tokens"]; got != float64(u.CachedTokens) {
+		if got := toMap(t, usage["input_tokens_details"])["cached_tokens"]; got != float64(cu.CachedTokens) {
 			t.Errorf("[responses] cached_tokens: %v", got)
 		}
 	}
@@ -393,7 +416,7 @@ func TestConvertResponseFullMatrix(t *testing.T) {
 		{model.ProtocolChatCompletions, model.ProtocolChatCompletions}: "length",
 		{model.ProtocolMessages, model.ProtocolChatCompletions}:        "max_tokens", // length -> anthropic stop_reason
 		{model.ProtocolResponses, model.ProtocolChatCompletions}:       "length",
-		{model.ProtocolChatCompletions, model.ProtocolMessages}:        "max_tokens",
+		{model.ProtocolChatCompletions, model.ProtocolMessages}:        "length", // anthropic max_tokens -> chat length
 		{model.ProtocolMessages, model.ProtocolMessages}:               "max_tokens",
 		{model.ProtocolResponses, model.ProtocolMessages}:              "max_tokens",
 	}
@@ -406,12 +429,13 @@ func TestConvertResponseFullMatrix(t *testing.T) {
 			if usage != wantUsage[up] {
 				t.Errorf("%s 上游 -> %s 客户端 usage = %+v", up, in, usage)
 			}
-			assertClientResponseShape(t, in, toObj(t, body), "你好", wantID[up], wantUsage[up], finish[[2]model.Protocol{in, up}])
+			assertClientResponseShape(t, in, up, toObj(t, body), "你好", wantID[up], wantUsage[up], finish[[2]model.Protocol{in, up}])
 		}
 	}
-	// responses 不能作为上游被解析（仅支持原生透传）
-	if _, _, err := provider.ConvertResponse(model.ProtocolChatCompletions, model.ProtocolResponses, []byte(`{}`), "m"); err == nil {
-		t.Error("responses 上游解析应报错")
+	// responses 可作为原生上游，经统一结果再转换成其它客户端协议；
+	// 非法 JSON 仍必须报错。
+	if _, _, err := provider.ConvertResponse(model.ProtocolChatCompletions, model.ProtocolResponses, []byte(`broken`), "m"); err == nil {
+		t.Error("responses 上游非法 JSON 应报错")
 	}
 	// 非法 JSON 上游体
 	for _, up := range []model.Protocol{model.ProtocolChatCompletions, model.ProtocolMessages} {
@@ -433,11 +457,13 @@ func TestConvertResponseFinishReasonMapping(t *testing.T) {
 		{model.ProtocolChatCompletions, "", model.ProtocolChatCompletions, "stop"},
 		{model.ProtocolChatCompletions, "", model.ProtocolMessages, "end_turn"},
 		{model.ProtocolChatCompletions, "tool_calls", model.ProtocolMessages, "tool_use"},
-		{model.ProtocolMessages, "max_tokens", model.ProtocolChatCompletions, "max_tokens"},
+		{model.ProtocolMessages, "max_tokens", model.ProtocolChatCompletions, "length"},
 		{model.ProtocolMessages, "max_tokens", model.ProtocolMessages, "max_tokens"},
 		{model.ProtocolMessages, "end_turn", model.ProtocolChatCompletions, "stop"},
 		{model.ProtocolMessages, "stop_sequence", model.ProtocolChatCompletions, "stop"},
 		{model.ProtocolMessages, "stop_sequence", model.ProtocolMessages, "end_turn"},
+		{model.ProtocolMessages, "refusal", model.ProtocolChatCompletions, "content_filter"},
+		{model.ProtocolChatCompletions, "content_filter", model.ProtocolMessages, "refusal"},
 		{model.ProtocolMessages, "", model.ProtocolChatCompletions, "stop"},
 		{model.ProtocolMessages, "", model.ProtocolMessages, "end_turn"},
 	}
@@ -486,16 +512,25 @@ func TestConvertResponseUsageAndEdgeMapping(t *testing.T) {
 	if u.PromptTokens != 30 || u.CompletionTokens != 5 || u.TotalTokens != 35 || u.CachedTokens != 9 || u.CacheWriteTokens != 7 {
 		t.Errorf("usage = %+v", u)
 	}
-	if got := toMap(t, toObj(t, body)["usage"])["prompt_tokens_details"]; got == nil {
-		t.Error("chat 客户端应带 prompt_tokens_details")
+	chatUsage := toMap(t, toObj(t, body)["usage"])
+	if chatUsage["prompt_tokens"] != float64(46) || chatUsage["total_tokens"] != float64(51) {
+		t.Errorf("chat 客户端 usage 应按 OpenAI 总输入口径: %v", chatUsage)
+	}
+	chatDetails := toMap(t, chatUsage["prompt_tokens_details"])
+	if chatDetails["cached_tokens"] != float64(9) || chatDetails["cache_write_tokens"] != float64(7) {
+		t.Errorf("chat 客户端应带缓存明细: %v", chatDetails)
 	}
 	body2, _, err := provider.ConvertResponse(model.ProtocolResponses, model.ProtocolMessages, up, "m")
 	if err != nil {
 		t.Fatal(err)
 	}
-	details := toMap(t, toObj(t, body2)["usage"])["input_tokens_details"]
-	if toMap(t, details)["cached_tokens"] != float64(9) {
-		t.Errorf("responses 客户端 cached_tokens: %v", details)
+	respUsage := toMap(t, toObj(t, body2)["usage"])
+	if respUsage["input_tokens"] != float64(46) || respUsage["total_tokens"] != float64(51) {
+		t.Errorf("responses 客户端 usage 应按 OpenAI 总输入口径: %v", respUsage)
+	}
+	details := toMap(t, respUsage["input_tokens_details"])
+	if details["cached_tokens"] != float64(9) || details["cache_write_tokens"] != float64(7) {
+		t.Errorf("responses 客户端缓存明细: %v", details)
 	}
 
 	// 上游未报告 usage：全部为零值，客户端 usage 结构仍完整
@@ -546,10 +581,12 @@ var upAnthropicStreamEvents = []string{
 
 // assertChatClientStream 校验 chat/completions 客户端的全流：
 // feed 阶段只有内容增量；收尾固定 [finish 块, usage 块, [DONE]]。
-func assertChatClientStream(t *testing.T, feed, done [][]byte, wantText, wantID, wantModel string, u provider.Usage) {
+func assertChatClientStream(t *testing.T, feed, done [][]byte, wantText, wantID, wantModel string, u provider.Usage, up model.Protocol) {
 	t.Helper()
+	cu := expectedClientUsage(model.ProtocolChatCompletions, up, u)
 	all := append(append([][]byte{}, feed...), done...)
 	var text strings.Builder
+	sawRole := false
 	for _, c := range all {
 		if string(c) == "[DONE]" {
 			continue
@@ -565,8 +602,15 @@ func assertChatClientStream(t *testing.T, feed, done [][]byte, wantText, wantID,
 		if _, ok := m["created"]; !ok {
 			t.Errorf("chunk 缺 created 必填字段: %v", m)
 		}
-		ch := toMap(t, toArr(t, m["choices"])[0])
+		choices := toArr(t, m["choices"])
+		if len(choices) == 0 {
+			continue
+		}
+		ch := toMap(t, choices[0])
 		delta := toMap(t, ch["delta"])
+		if delta["role"] == "assistant" {
+			sawRole = true
+		}
 		if s, ok := delta["content"]; ok {
 			if s == "" {
 				t.Error("不应发出空 content 增量")
@@ -576,6 +620,9 @@ func assertChatClientStream(t *testing.T, feed, done [][]byte, wantText, wantID,
 	}
 	if text.String() != wantText {
 		t.Errorf("流式文本 = %q, want %q", text.String(), wantText)
+	}
+	if wantText != "" && !sawRole {
+		t.Error("首个 assistant 增量应带 role=assistant")
 	}
 	// feed 阶段不应有 finish/usage
 	for _, c := range feed {
@@ -598,20 +645,21 @@ func assertChatClientStream(t *testing.T, feed, done [][]byte, wantText, wantID,
 	}
 	usageChunk := toObj(t, done[1])
 	usage := toMap(t, usageChunk["usage"])
-	if usage["prompt_tokens"] != float64(u.PromptTokens) ||
-		usage["completion_tokens"] != float64(u.CompletionTokens) ||
-		usage["total_tokens"] != float64(u.TotalTokens) {
+	if usage["prompt_tokens"] != float64(cu.PromptTokens) ||
+		usage["completion_tokens"] != float64(cu.CompletionTokens) ||
+		usage["total_tokens"] != float64(cu.TotalTokens) {
 		t.Errorf("usage 块: %v (want %+v)", usage, u)
 	}
-	if got := toMap(t, usage["prompt_tokens_details"])["cached_tokens"]; got != float64(u.CachedTokens) {
+	if got := toMap(t, usage["prompt_tokens_details"])["cached_tokens"]; got != float64(cu.CachedTokens) {
 		t.Errorf("cached_tokens: %v", got)
 	}
 }
 
 // assertAnthropicClientStream 校验 messages 客户端的全流：
 // message_start -> content_block_start -> text_delta… -> [content_block_stop, message_delta, message_stop]。
-func assertAnthropicClientStream(t *testing.T, feed, done [][]byte, wantText string, u provider.Usage) {
+func assertAnthropicClientStream(t *testing.T, feed, done [][]byte, wantText string, u provider.Usage, up model.Protocol) {
 	t.Helper()
+	cu := expectedClientUsage(model.ProtocolMessages, up, u)
 	var text strings.Builder
 	for i, c := range feed {
 		m := toObj(t, c)
@@ -655,9 +703,12 @@ func assertAnthropicClientStream(t *testing.T, feed, done [][]byte, wantText str
 	if text.String() != wantText {
 		t.Errorf("流式文本 = %q, want %q", text.String(), wantText)
 	}
-	// 收尾三段式
+	// 有文本时先闭合文本块；空响应直接进入 message_delta/message_stop。
 	wantDone := []string{"content_block_stop", "message_delta", "message_stop"}
-	if len(done) != 3 {
+	if wantText == "" {
+		wantDone = []string{"message_delta", "message_stop"}
+	}
+	if len(done) != len(wantDone) {
 		t.Fatalf("收尾事件数: %d (%v)", len(done), done)
 	}
 	for i, c := range done {
@@ -666,14 +717,20 @@ func assertAnthropicClientStream(t *testing.T, feed, done [][]byte, wantText str
 			t.Errorf("收尾事件 %d: got %v want %s", i, m["type"], wantDone[i])
 		}
 	}
-	md := toObj(t, done[1])
+	md := toObj(t, done[len(done)-2])
 	mu := toMap(t, md["usage"])
-	if got := mu["output_tokens"]; got != float64(u.CompletionTokens) {
-		t.Errorf("message_delta output_tokens = %v, want %d", got, u.CompletionTokens)
+	if got := mu["output_tokens"]; got != float64(cu.CompletionTokens) {
+		t.Errorf("message_delta output_tokens = %v, want %d", got, cu.CompletionTokens)
 	}
 	// chat 上游的 prompt_tokens 流末才到：message_start 已发出，须在 message_delta 补报
-	if got := mu["input_tokens"]; got != float64(u.PromptTokens) {
-		t.Errorf("message_delta input_tokens = %v, want %d", got, u.PromptTokens)
+	if got := mu["input_tokens"]; got != float64(cu.PromptTokens) {
+		t.Errorf("message_delta input_tokens = %v, want %d", got, cu.PromptTokens)
+	}
+	if got := mu["cache_read_input_tokens"]; got != float64(cu.CachedTokens) {
+		t.Errorf("message_delta cache_read_input_tokens = %v, want %d", got, cu.CachedTokens)
+	}
+	if got := mu["cache_creation_input_tokens"]; got != float64(cu.CacheWriteTokens) {
+		t.Errorf("message_delta cache_creation_input_tokens = %v, want %d", got, cu.CacheWriteTokens)
 	}
 	if got := toMap(t, md["delta"])["stop_reason"]; got != "end_turn" {
 		t.Errorf("stop_reason = %v", got)
@@ -684,8 +741,9 @@ func assertAnthropicClientStream(t *testing.T, feed, done [][]byte, wantText str
 // 事件顺序、sequence_number 连续递增、item_id 归属、completed 携带 usage，
 // 以及官方 SDK 严格校验的必填字段（created_at/parallel_tool_calls/tool_choice/tools、
 // delta 的 logprobs、usage 明细）。
-func assertResponsesClientStream(t *testing.T, feed, done [][]byte, wantText, wantID, wantModel string, u provider.Usage) {
+func assertResponsesClientStream(t *testing.T, feed, done [][]byte, wantText, wantID, wantModel string, u provider.Usage, up model.Protocol) {
 	t.Helper()
+	cu := expectedClientUsage(model.ProtocolResponses, up, u)
 	all := append(append([][]byte{}, feed...), done...)
 	var types []string
 	var text strings.Builder
@@ -774,17 +832,17 @@ func assertResponsesClientStream(t *testing.T, feed, done [][]byte, wantText, wa
 				t.Errorf("completed output: %v", output)
 			}
 			usage := toMap(t, resp["usage"])
-			if usage["input_tokens"] != float64(u.PromptTokens) ||
-				usage["output_tokens"] != float64(u.CompletionTokens) ||
-				usage["total_tokens"] != float64(u.TotalTokens) {
+			if usage["input_tokens"] != float64(cu.PromptTokens) ||
+				usage["output_tokens"] != float64(cu.CompletionTokens) ||
+				usage["total_tokens"] != float64(cu.TotalTokens) {
 				t.Errorf("completed usage: %v (want %+v)", usage, u)
 			}
 			details := toMap(t, usage["input_tokens_details"])
-			if details["cached_tokens"] != float64(u.CachedTokens) {
+			if details["cached_tokens"] != float64(cu.CachedTokens) {
 				t.Errorf("completed cached_tokens: %v", details)
 			}
-			if _, ok := details["cache_write_tokens"]; !ok {
-				t.Errorf("usage 缺 cache_write_tokens 必填字段: %v", details)
+			if got := details["cache_write_tokens"]; got != float64(cu.CacheWriteTokens) {
+				t.Errorf("completed cache_write_tokens: %v", details)
 			}
 			if _, ok := usage["output_tokens_details"]; !ok {
 				t.Errorf("usage 缺 output_tokens_details 必填字段: %v", usage)
@@ -860,15 +918,15 @@ func TestStreamConvertFullMatrix(t *testing.T) {
 			}
 			switch in {
 			case model.ProtocolChatCompletions:
-				assertChatClientStream(t, feed, done, "你好", src.id, src.model, src.usage)
+				assertChatClientStream(t, feed, done, "你好", src.id, src.model, src.usage, up)
 			case model.ProtocolMessages:
-				assertAnthropicClientStream(t, feed, done, "你好", src.usage)
+				assertAnthropicClientStream(t, feed, done, "你好", src.usage, up)
 			case model.ProtocolResponses:
 				wantID := src.id
 				if wantID == "" {
 					wantID = "resp_0"
 				}
-				assertResponsesClientStream(t, feed, done, "你好", wantID, src.model, src.usage)
+				assertResponsesClientStream(t, feed, done, "你好", wantID, src.model, src.usage, up)
 			}
 		}
 	}
@@ -894,7 +952,7 @@ func TestStreamConvertEstimateAndZeroText(t *testing.T) {
 	if usage.PromptTokens != 7 || usage.CompletionTokens <= 0 {
 		t.Errorf("usage = %+v", usage)
 	}
-	assertAnthropicClientStream(t, feed, done, "hello world", usage)
+	assertAnthropicClientStream(t, feed, done, "hello world", usage, model.ProtocolChatCompletions)
 
 	// 零文本 + 上游已报告 usage：usage 原样保留，不引入估算
 	conv2, err := provider.NewStreamConverter(model.ProtocolChatCompletions, model.ProtocolMessages)
@@ -912,7 +970,7 @@ func TestStreamConvertEstimateAndZeroText(t *testing.T) {
 	if usage2.Source != provider.UsageFromUpstream || usage2.PromptTokens != 5 || usage2.CompletionTokens != 0 {
 		t.Errorf("零文本 usage = %+v", usage2)
 	}
-	assertChatClientStream(t, feed2, done2, "", "", "", usage2)
+	assertChatClientStream(t, feed2, done2, "", "chatcmpl_0", "", usage2, model.ProtocolMessages)
 
 	// 零文本 + 上游未报告 usage：纯估算兜底，全部为零
 	conv3, err := provider.NewStreamConverter(model.ProtocolMessages, model.ProtocolChatCompletions)
@@ -927,7 +985,7 @@ func TestStreamConvertEstimateAndZeroText(t *testing.T) {
 	if usage3.Source != provider.UsageFromEstimate || usage3.PromptTokens != 0 || usage3.CompletionTokens != 0 || usage3.TotalTokens != 0 {
 		t.Errorf("纯估算 usage = %+v", usage3)
 	}
-	assertAnthropicClientStream(t, feed3, done3, "", usage3)
+	assertAnthropicClientStream(t, feed3, done3, "", usage3, model.ProtocolChatCompletions)
 }
 
 func TestStreamConverterGuards(t *testing.T) {
@@ -956,7 +1014,7 @@ func TestStreamConverterGuards(t *testing.T) {
 	if usage.PromptTokens != 4 || usage.CompletionTokens != 1 || usage.TotalTokens != 5 {
 		t.Errorf("usage = %+v", usage)
 	}
-	assertAnthropicClientStream(t, feed, done, "he", usage)
+	assertAnthropicClientStream(t, feed, done, "he", usage, model.ProtocolResponses)
 }
 
 // ---------- 中间表示 ----------
@@ -1072,5 +1130,71 @@ func TestConvertResponseToolCalls(t *testing.T) {
 		if !sawFC {
 			t.Errorf("%s -> responses 缺 function_call 条目: %v", tc.up, om["output"])
 		}
+	}
+}
+
+func TestConvertImagesAndThinkingAcrossProtocols(t *testing.T) {
+	// Anthropic image -> OpenAI Chat：不得丢弃 base64/URL 图片。
+	msReq := `{"model":"claude","max_tokens":64,"messages":[{"role":"user","content":[` +
+		`{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}},` +
+		`{"type":"text","text":"看图"}]}]}`
+	chatBody, err := provider.ConvertRequest(model.ProtocolMessages, model.ProtocolChatCompletions, []byte(msReq), "deepseek-flash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chatReq := toObj(t, chatBody)
+	content := toArr(t, toMap(t, toArr(t, chatReq["messages"])[0])["content"])
+	if len(content) != 2 || toMap(t, content[0])["type"] != "image_url" ||
+		toMap(t, toMap(t, content[0])["image_url"])["url"] != "data:image/png;base64,QUJD" ||
+		toMap(t, content[1])["text"] != "看图" {
+		t.Fatalf("MS -> CC 图片转换错误: %s", chatBody)
+	}
+
+	// OpenAI Chat 的 reasoning_content + tool_calls -> Anthropic thinking + tool_use。
+	upResp := mustJSON(t, map[string]any{
+		"id": "c1", "model": "deepseek-flash",
+		"choices": []map[string]any{{
+			"index": 0, "finish_reason": "tool_calls",
+			"message": map[string]any{
+				"role": "assistant", "content": nil, "reasoning_content": "先查天气",
+				"tool_calls": []map[string]any{{
+					"id": "call_1", "type": "function",
+					"function": map[string]any{"name": "get_weather", "arguments": `{"city":"上海"}`},
+				}},
+			},
+		}},
+	})
+	msRespBody, _, err := provider.ConvertResponse(model.ProtocolMessages, model.ProtocolChatCompletions, upResp, "deepseek-flash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msResp := toObj(t, msRespBody)
+	blocks := toArr(t, msResp["content"])
+	if len(blocks) != 2 || toMap(t, blocks[0])["type"] != "thinking" ||
+		toMap(t, blocks[0])["thinking"] != "先查天气" ||
+		toMap(t, blocks[0])["signature"] == "" ||
+		toMap(t, blocks[1])["type"] != "tool_use" {
+		t.Fatalf("CC -> MS thinking/tool_use 转换错误: %s", msRespBody)
+	}
+
+	// 客户端把 thinking + tool_use 与 tool_result 带回 -> Chat 上游 assistant 必须带 reasoning_content。
+	next := mustJSON(t, map[string]any{
+		"model": "deepseek-flash", "max_tokens": 64,
+		"messages": []map[string]any{
+			{"role": "user", "content": "查询上海天气"},
+			{"role": "assistant", "content": blocks},
+			{"role": "user", "content": []map[string]any{{
+				"type": "tool_result", "tool_use_id": "call_1", "content": "上海晴",
+			}}},
+		},
+	})
+	nextChat, err := provider.ConvertRequest(model.ProtocolMessages, model.ProtocolChatCompletions, next, "deepseek-flash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextReq := toObj(t, nextChat)
+	assistant := toMap(t, toArr(t, nextReq["messages"])[1])
+	if assistant["reasoning_content"] != "先查天气" || assistant["role"] != "assistant" {
+		t.Fatalf("MS -> CC 未回传 reasoning_content: %s", nextChat)
 	}
 }

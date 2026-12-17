@@ -123,6 +123,21 @@ func (ch *Channel) IsNative(p Protocol) bool {
 	return false
 }
 
+// ConvertedUpstreamProtocol 返回协议转换时该渠道实际写入的上游协议。
+// 优先级与网关候选选择一致：chat_completions -> messages -> responses；
+// 渠道尚未探测协议时按厂家默认风格回退。调用方仅在非原生候选上使用。
+func (ch *Channel) ConvertedUpstreamProtocol(inbound Protocol) Protocol {
+	for _, p := range []Protocol{ProtocolChatCompletions, ProtocolMessages, ProtocolResponses} {
+		if p != inbound && ch.IsNative(p) {
+			return p
+		}
+	}
+	if ch.Provider == ProviderAnthropic {
+		return ProtocolMessages
+	}
+	return ProtocolChatCompletions
+}
+
 // SetProtocols 规范化写入协议列表（去重、只保留合法值、稳定排序）。
 func (ch *Channel) SetProtocols(ps []Protocol) {
 	ch.Protocols = joinProtocols(ps)

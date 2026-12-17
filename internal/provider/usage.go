@@ -33,24 +33,55 @@ func (u Usage) Normalize() Usage {
 	return u
 }
 
+// usageForClient 将上游 usage 口径转换为客户端协议口径。
+//
+// 三种协议对输入 token 的统计方式不同：
+//   - OpenAI（chat_completions / responses）：input/prompt_tokens 是总输入，
+//     cached_tokens 与 cache_write_tokens 已包含在其中；
+//   - Anthropic（messages）：input_tokens 只统计未命中/未写入缓存的输入，
+//     总输入 = input_tokens + cache_creation_input_tokens + cache_read_input_tokens。
+//
+// 转换路径必须按客户端协议回写，否则会出现缓存 token 被重复计算或遗漏。
+// 上游原值仍由调用方保存，用于日志与计价（usage_style 表示上游口径）。
+func usageForClient(client, upstream model.Protocol, u Usage) Usage {
+	if client == "" || upstream == "" || client == upstream {
+		return u.Normalize()
+	}
+	out := u
+	switch {
+	case upstream != model.ProtocolMessages && client == model.ProtocolMessages:
+		// OpenAI 总输入 -> Anthropic 非缓存输入。
+		out.PromptTokens -= out.CachedTokens + out.CacheWriteTokens
+		if out.PromptTokens < 0 {
+			out.PromptTokens = 0
+		}
+	case upstream == model.ProtocolMessages && client != model.ProtocolMessages:
+		// Anthropic 非缓存输入 -> OpenAI 总输入。
+		out.PromptTokens += out.CachedTokens + out.CacheWriteTokens
+	}
+	out.TotalTokens = out.PromptTokens + out.CompletionTokens
+	return out
+}
+
 // ---------- 非流式：按上游协议解析响应体 ----------
+
+type upstreamUsageDetails struct {
+	CachedTokens     *int64 `json:"cached_tokens"`
+	CacheWriteTokens *int64 `json:"cache_write_tokens"`
+}
 
 // upstreamUsage 各协议原始 usage 的宽松载体。
 type upstreamUsage struct {
 	// openai chat/completions
-	PromptTokens     *int64 `json:"prompt_tokens"`
-	CompletionTokens *int64 `json:"completion_tokens"`
-	TotalTokens      *int64 `json:"total_tokens"`
-	PromptDetails    *struct {
-		CachedTokens *int64 `json:"cached_tokens"`
-	} `json:"prompt_tokens_details"`
+	PromptTokens     *int64                `json:"prompt_tokens"`
+	CompletionTokens *int64                `json:"completion_tokens"`
+	TotalTokens      *int64                `json:"total_tokens"`
+	PromptDetails    *upstreamUsageDetails `json:"prompt_tokens_details"`
 
 	// openai responses / anthropic messages
-	InputTokens  *int64 `json:"input_tokens"`
-	OutputTokens *int64 `json:"output_tokens"`
-	InputDetails *struct {
-		CachedTokens *int64 `json:"cached_tokens"`
-	} `json:"input_tokens_details"`
+	InputTokens  *int64                `json:"input_tokens"`
+	OutputTokens *int64                `json:"output_tokens"`
+	InputDetails *upstreamUsageDetails `json:"input_tokens_details"`
 
 	// anthropic
 	CacheCreation *int64 `json:"cache_creation_input_tokens"`
@@ -67,6 +98,7 @@ func (u *upstreamUsage) toUsage() Usage {
 		usage.TotalTokens = deref(u.TotalTokens)
 		if u.PromptDetails != nil {
 			usage.CachedTokens = deref(u.PromptDetails.CachedTokens)
+			usage.CacheWriteTokens = deref(u.PromptDetails.CacheWriteTokens)
 		}
 	case u.InputTokens != nil || u.OutputTokens != nil: // responses / messages
 		usage.PromptTokens = deref(u.InputTokens)
@@ -74,6 +106,9 @@ func (u *upstreamUsage) toUsage() Usage {
 		usage.TotalTokens = deref(u.TotalTokens)
 		if u.InputDetails != nil {
 			usage.CachedTokens = deref(u.InputDetails.CachedTokens)
+			if u.CacheCreation == nil {
+				usage.CacheWriteTokens = deref(u.InputDetails.CacheWriteTokens)
+			}
 		}
 		if u.CacheRead != nil {
 			usage.CachedTokens = deref(u.CacheRead)
@@ -137,6 +172,8 @@ type StreamUsageParser interface {
 	Text() string
 	// ArgsText 累积的工具调用参数 JSON 串（估算兜底用）。
 	ArgsText() string
+	// Reasoning 累积的思考内容（chat reasoning_content / messages thinking）。
+	Reasoning() string
 	// FinishReason 上游流中报告的结束原因（如 stop/length/end_turn/max_tokens）；
 	// 上游未报告时为空串。
 	FinishReason() string
@@ -159,6 +196,7 @@ type openaiStreamParser struct {
 	hasUsage bool
 	text     strings.Builder
 	args     strings.Builder
+	reason   strings.Builder
 	finish   string
 	tools    streamToolTracker
 }
@@ -170,7 +208,12 @@ func (p *openaiStreamParser) Feed(data []byte) error {
 		Delta   string         `json:"delta"`
 		Choices []struct {
 			Delta struct {
-				Content   string `json:"content"`
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+				Refusal          string `json:"refusal"`
+				FunctionCall     struct {
+					Arguments string `json:"arguments"`
+				} `json:"function_call"`
 				ToolCalls []struct {
 					Function struct {
 						Arguments string `json:"arguments"`
@@ -180,7 +223,11 @@ func (p *openaiStreamParser) Feed(data []byte) error {
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 		Response *struct {
-			Usage *upstreamUsage `json:"usage"`
+			Usage             *upstreamUsage `json:"usage"`
+			Status            string         `json:"status"`
+			IncompleteDetails *struct {
+				Reason string `json:"reason"`
+			} `json:"incomplete_details"`
 		} `json:"response"`
 	}
 	if err := json.Unmarshal(data, &chunk); err != nil {
@@ -190,6 +237,9 @@ func (p *openaiStreamParser) Feed(data []byte) error {
 	// chat/completions: choices[].delta.content（工具参数单独累积，不混入文本）
 	for _, ch := range chunk.Choices {
 		p.text.WriteString(ch.Delta.Content)
+		p.reason.WriteString(ch.Delta.ReasoningContent)
+		p.text.WriteString(ch.Delta.Refusal)
+		p.args.WriteString(ch.Delta.FunctionCall.Arguments)
 		for _, tc := range ch.Delta.ToolCalls {
 			p.args.WriteString(tc.Function.Arguments)
 		}
@@ -198,11 +248,22 @@ func (p *openaiStreamParser) Feed(data []byte) error {
 		}
 	}
 	// responses: response.output_text.delta / function_call_arguments.delta
-	if chunk.Type == "response.output_text.delta" {
+	if chunk.Type == "response.output_text.delta" || chunk.Type == "response.refusal.delta" {
 		p.text.WriteString(chunk.Delta)
+	}
+	if chunk.Type == "response.reasoning_summary_text.delta" || chunk.Type == "response.reasoning_text.delta" {
+		p.reason.WriteString(chunk.Delta)
 	}
 	if chunk.Type == "response.function_call_arguments.delta" {
 		p.args.WriteString(chunk.Delta)
+	}
+	if chunk.Type == "response.incomplete" && chunk.Response != nil && chunk.Response.IncompleteDetails != nil {
+		switch chunk.Response.IncompleteDetails.Reason {
+		case "max_output_tokens":
+			p.finish = "length"
+		case "content_filter":
+			p.finish = "content_filter"
+		}
 	}
 	// responses: response.completed 带 response.usage
 	if chunk.Response != nil && chunk.Response.Usage != nil {
@@ -220,6 +281,7 @@ func (p *openaiStreamParser) Feed(data []byte) error {
 func (p *openaiStreamParser) Usage() (Usage, bool) { return p.usage, p.hasUsage }
 func (p *openaiStreamParser) Text() string         { return p.text.String() }
 func (p *openaiStreamParser) ArgsText() string     { return p.args.String() }
+func (p *openaiStreamParser) Reasoning() string    { return p.reason.String() }
 func (p *openaiStreamParser) FinishReason() string { return p.finish }
 func (p *openaiStreamParser) ResponseToolCalls() int {
 	return p.tools.total()
@@ -232,6 +294,7 @@ type anthropicStreamParser struct {
 	hasUsage bool
 	text     strings.Builder
 	args     strings.Builder
+	reason   strings.Builder
 	finish   string
 	tools    streamToolTracker
 }
@@ -241,6 +304,7 @@ func (p *anthropicStreamParser) Feed(data []byte) error {
 		Type  string `json:"type"`
 		Delta struct {
 			Text        string `json:"text"`
+			Thinking    string `json:"thinking"`
 			Type        string `json:"type"`
 			PartialJSON string `json:"partial_json"`
 			StopReason  string `json:"stop_reason"`
@@ -256,8 +320,17 @@ func (p *anthropicStreamParser) Feed(data []byte) error {
 	p.tools.observe(data)
 	switch ev.Type {
 	case "content_block_delta":
-		p.text.WriteString(ev.Delta.Text)
-		p.args.WriteString(ev.Delta.PartialJSON) // input_json_delta 参数增量单独累积
+		switch ev.Delta.Type {
+		case "thinking_delta":
+			p.reason.WriteString(ev.Delta.Thinking)
+		case "signature_delta":
+			// 上游签名无需计入文本或思考内容。
+		case "input_json_delta":
+			p.args.WriteString(ev.Delta.PartialJSON)
+		default:
+			p.text.WriteString(ev.Delta.Text)
+			p.args.WriteString(ev.Delta.PartialJSON)
+		}
 	case "message_start":
 		if ev.Message != nil && ev.Message.Usage != nil {
 			u := ev.Message.Usage.toUsage()
@@ -272,8 +345,19 @@ func (p *anthropicStreamParser) Feed(data []byte) error {
 		}
 		if ev.Usage != nil {
 			u := ev.Usage.toUsage()
-			p.usage.CompletionTokens = u.CompletionTokens
-			p.usage.TotalTokens = p.usage.PromptTokens + u.CompletionTokens
+			if ev.Usage.InputTokens != nil {
+				p.usage.PromptTokens = u.PromptTokens
+			}
+			if ev.Usage.CacheRead != nil {
+				p.usage.CachedTokens = u.CachedTokens
+			}
+			if ev.Usage.CacheCreation != nil {
+				p.usage.CacheWriteTokens = u.CacheWriteTokens
+			}
+			if ev.Usage.OutputTokens != nil {
+				p.usage.CompletionTokens = u.CompletionTokens
+			}
+			p.usage.TotalTokens = p.usage.PromptTokens + p.usage.CompletionTokens
 			p.hasUsage = true
 		}
 	}
@@ -289,6 +373,9 @@ func (p *anthropicStreamParser) Usage() (Usage, bool) {
 }
 func (p *anthropicStreamParser) Text() string     { return p.text.String() }
 func (p *anthropicStreamParser) ArgsText() string { return p.args.String() }
+func (p *anthropicStreamParser) Reasoning() string {
+	return p.reason.String()
+}
 func (p *anthropicStreamParser) FinishReason() string {
 	return p.finish
 }

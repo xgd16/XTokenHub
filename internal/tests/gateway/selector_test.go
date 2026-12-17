@@ -179,16 +179,19 @@ func TestSelectCandidatesGroupRouting(t *testing.T) {
 		chName  string
 		upModel string
 		mode    model.ForwardMode
+		upProto model.Protocol
 	}{
-		{"conv-ch", "glm-flash", model.ForwardConverted},            // 渠道 P1，非原生
-		{"free-ch-p5", "glm-flash", model.ForwardNativePassthrough}, // 渠道 P5，原生
-		{"free-ch-p5", "deepseek-free", model.ForwardNativePassthrough},
-		{"paid-ch-p1", "deepseek-chat", model.ForwardNativePassthrough},
+		{"conv-ch", "glm-flash", model.ForwardConverted, model.ProtocolMessages},                   // 渠道 P1，非原生
+		{"free-ch-p5", "glm-flash", model.ForwardNativePassthrough, model.ProtocolChatCompletions}, // 渠道 P5，原生
+		{"free-ch-p5", "deepseek-free", model.ForwardNativePassthrough, model.ProtocolChatCompletions},
+		{"paid-ch-p1", "deepseek-chat", model.ForwardNativePassthrough, model.ProtocolChatCompletions},
 	}
 	for i, w := range want {
-		if cands[i].Channel.Name != w.chName || cands[i].UpstreamModel != w.upModel || cands[i].Mode != w.mode {
-			t.Errorf("cands[%d] = {%s %s %v}, want {%s %s %v}", i,
-				cands[i].Channel.Name, cands[i].UpstreamModel, cands[i].Mode, w.chName, w.upModel, w.mode)
+		if cands[i].Channel.Name != w.chName || cands[i].UpstreamModel != w.upModel ||
+			cands[i].Mode != w.mode || cands[i].UpstreamProtocol != w.upProto {
+			t.Errorf("cands[%d] = {%s %s %v %s}, want {%s %s %v %s}", i,
+				cands[i].Channel.Name, cands[i].UpstreamModel, cands[i].Mode, cands[i].UpstreamProtocol,
+				w.chName, w.upModel, w.mode, w.upProto)
 		}
 	}
 }

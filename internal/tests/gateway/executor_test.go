@@ -126,6 +126,9 @@ func TestExecutorPassthroughNonStream(t *testing.T) {
 	if lg.ForwardMode != model.ForwardNativePassthrough || lg.UpstreamStatus != 200 {
 		t.Errorf("log = %+v", lg)
 	}
+	if lg.UpstreamProtocol != model.ProtocolChatCompletions {
+		t.Errorf("upstream_protocol = %q, want chat_completions", lg.UpstreamProtocol)
+	}
 	if lg.PromptTokens != 12 || lg.CompletionTokens != 6 || lg.CachedTokens != 4 {
 		t.Errorf("usage 错误: %+v", lg)
 	}
@@ -167,12 +170,18 @@ func TestExecutorConvertedNonStream(t *testing.T) {
 		t.Errorf("应为 anthropic message 形态: %v", resp)
 	}
 	usage := resp["usage"].(map[string]any)
-	if usage["input_tokens"] != float64(12) || usage["output_tokens"] != float64(6) {
+	// chat 上游 prompt_tokens=12 已包含 cached=4；转成 Anthropic 口径时
+	// input_tokens 必须扣掉缓存读取，避免客户端重复计数。
+	if usage["input_tokens"] != float64(8) || usage["output_tokens"] != float64(6) ||
+		usage["cache_read_input_tokens"] != float64(4) {
 		t.Errorf("usage 转换错误: %v", usage)
 	}
 	lg := logs.snapshot()[0]
 	if lg.ForwardMode != model.ForwardConverted {
 		t.Errorf("forward_mode = %s", lg.ForwardMode)
+	}
+	if lg.UpstreamProtocol != model.ProtocolChatCompletions {
+		t.Errorf("messages -> chat 的 upstream_protocol = %q", lg.UpstreamProtocol)
 	}
 	if lg.PromptTokens != 12 || lg.CompletionTokens != 6 {
 		t.Errorf("usage: %+v", lg)

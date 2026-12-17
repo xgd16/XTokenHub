@@ -3,7 +3,7 @@ import { render, screen } from '@testing-library/react'
 import { Table } from 'antd'
 import type { RequestLog } from '../api/log'
 import { formatMoney } from '../utils/money'
-import { costTip, mobileLogColumns } from './RequestLogs'
+import { costTip, logColumns, mobileLogColumns } from './RequestLogs'
 
 /**
  * 回归：状态列必须显式声明 dataIndex。
@@ -67,5 +67,17 @@ describe('移动端日志表列定义', () => {
     )
     // 无口径无时段（未定价模型）
     expect(costTip(row)).toBe('未定价模型记 0')
+  })
+
+  it('转换请求在协议列展示入站 → 上游协议', () => {
+    render(
+      <Table
+        rowKey="id"
+        dataSource={[{ ...row, protocol: 'messages', upstream_protocol: 'chat_completions', forward_mode: 'converted' }]}
+        pagination={false}
+        columns={logColumns(money)}
+      />,
+    )
+    expect(screen.getByText('messages → chat')).toBeTruthy()
   })
 })

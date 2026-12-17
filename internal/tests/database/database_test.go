@@ -125,6 +125,52 @@ func TestMigrateMemoryDedupeIndex(t *testing.T) {
 	}
 }
 
+func TestMigrateBackfillsUpstreamProtocol(t *testing.T) {
+	db, err := database.Open(&config.DatabaseConfig{Path: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+
+	oa := model.Channel{Name: "oa", Provider: model.ProviderOpenAICompatible, BaseURL: "u", APIKey: "k", Protocols: "chat_completions"}
+	anth := model.Channel{Name: "anth", Provider: model.ProviderAnthropic, BaseURL: "u2", APIKey: "k", Protocols: "messages"}
+	if err := db.Create(&oa).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&anth).Error; err != nil {
+		t.Fatal(err)
+	}
+	rows := []model.RequestLog{
+		{Model: "m", Protocol: model.ProtocolMessages, ForwardMode: model.ForwardConverted, ChannelID: oa.ID},
+		{Model: "m", Protocol: model.ProtocolChatCompletions, ForwardMode: model.ForwardConverted, ChannelID: anth.ID},
+		{Model: "m", Protocol: model.ProtocolResponses, ForwardMode: model.ForwardNativePassthrough, ChannelID: oa.ID},
+		{Model: "m", Protocol: model.ProtocolMessages, ForwardMode: model.ForwardConverted, ChannelID: 999},
+	}
+	if err := db.Create(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	var got []model.RequestLog
+	if err := db.Order("id").Find(&got).Error; err != nil {
+		t.Fatal(err)
+	}
+	want := []model.Protocol{
+		model.ProtocolChatCompletions,
+		model.ProtocolMessages,
+		model.ProtocolResponses,
+		"",
+	}
+	for i, w := range want {
+		if got[i].UpstreamProtocol != w {
+			t.Errorf("row[%d].upstream_protocol = %q, want %q", i, got[i].UpstreamProtocol, w)
+		}
+	}
+}
+
 func TestOpenFileDB(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sub", "t.db")
 	cfg := &config.DatabaseConfig{Path: path}

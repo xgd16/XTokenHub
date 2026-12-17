@@ -192,6 +192,92 @@ func TestExecutorResponsesPassthroughEndpoint(t *testing.T) {
 	}
 }
 
+func TestExecutorMessagesClientCarriesImageAndReasoningToChatUpstream(t *testing.T) {
+	var gotBody []byte
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"c1","model":"deepseek-flash","choices":[{"index":0,"finish_reason":"tool_calls",` +
+			`"message":{"role":"assistant","content":null,"reasoning_content":"先思考",` +
+			`"tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"{\"x\":1}"}}]}}],` +
+			`"usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16}}`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	channels := &memChannels{items: []model.Channel{
+		ch("deepseek", model.ProviderOpenAICompatible, 1, 1, model.ChannelEnabled, "deepseek-flash", "chat_completions"),
+	}}
+	channels.items[0].BaseURL = srv.URL
+
+	exec := gateway.NewExecutor(channels, &memLogs{}, eventbus.New(), 5*time.Second)
+	c, w := ginCtx(t)
+	body := `{"model":"deepseek-flash","max_tokens":128,"tools":[{"name":"f","input_schema":{"type":"object"}}],"messages":[` +
+		`{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}},` +
+		`{"type":"text","text":"看图"}]},` +
+		`{"role":"assistant","content":[{"type":"thinking","thinking":"先前思考","signature":"sig"},` +
+		`{"type":"tool_use","id":"call_1","name":"f","input":{}}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"结果"}]}]}`
+	exec.Handle(c.Request.Context(), w, makeRequest(model.ProtocolMessages, body, false))
+
+	up := string(gotBody)
+	for _, want := range []string{
+		`"type":"image_url"`, `"url":"data:image/png;base64,QUJD"`,
+		`"reasoning_content":"先前思考"`, `"tool_call_id":"call_1"`, `"arguments":"{}"`,
+	} {
+		if !strings.Contains(up, want) {
+			t.Errorf("转换后的 chat 请求缺少 %q: %s", want, up)
+		}
+	}
+	out := w.Body.String()
+	for _, want := range []string{`"type":"thinking"`, `"thinking":"先思考"`, `"signature":"`, `"type":"tool_use"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("Anthropic 响应缺少 %q: %s", want, out)
+		}
+	}
+}
+
+func TestExecutorStreamMessagesThinkingFromChatUpstream(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(
+			"data: {\"id\":\"c1\",\"model\":\"deepseek-flash\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"先想\"}}]}\n\n" +
+				"data: {\"id\":\"c1\",\"model\":\"deepseek-flash\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}}]}\n\n" +
+				"data: {\"id\":\"c1\",\"model\":\"deepseek-flash\",\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" +
+				"data: [DONE]\n\n"))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	channels := &memChannels{items: []model.Channel{
+		ch("deepseek", model.ProviderOpenAICompatible, 1, 1, model.ChannelEnabled, "deepseek-flash", "chat_completions"),
+	}}
+	channels.items[0].BaseURL = srv.URL
+
+	exec := gateway.NewExecutor(channels, &memLogs{}, eventbus.New(), 5*time.Second)
+	c, w := ginCtx(t)
+	body := `{"model":"deepseek-flash","max_tokens":128,"stream":true,"tools":[{"name":"f","input_schema":{"type":"object"}}],` +
+		`"messages":[{"role":"user","content":"调用工具"}]}`
+	exec.Handle(c.Request.Context(), w, makeRequest(model.ProtocolMessages, body, true))
+
+	out := w.Body.String()
+	for _, want := range []string{
+		"event: content_block_start\n", `"type":"thinking"`,
+		`"type":"thinking_delta"`, `"thinking":"先想"`,
+		`"type":"signature_delta"`, `"type":"tool_use"`,
+		`"stop_reason":"tool_use"`, "event: message_stop\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("Anthropic SSE 缺少 %q: %s", want, out)
+		}
+	}
+	if strings.Contains(out, `"type":"text"`) {
+		t.Errorf("纯思考+工具调用不应产生空 text block: %s", out)
+	}
+}
+
 // anthropicStreamUpstream 返回 anthropic SSE 事件流的上游。
 func anthropicStreamUpstream(t *testing.T) *httptest.Server {
 	t.Helper()
@@ -241,6 +327,9 @@ func TestExecutorStreamConverted(t *testing.T) {
 	lg := logs.snapshot()[0]
 	if lg.ForwardMode != model.ForwardConverted || !lg.Stream {
 		t.Errorf("log = %+v", lg)
+	}
+	if lg.UpstreamProtocol != model.ProtocolMessages {
+		t.Errorf("chat -> messages 的 upstream_protocol = %q", lg.UpstreamProtocol)
 	}
 	if lg.PromptTokens != 20 || lg.CompletionTokens != 5 {
 		t.Errorf("usage: %+v", lg)

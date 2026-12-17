@@ -44,7 +44,37 @@ func TestSelectCandidatesExcludesResponsesOnlyForConversion(t *testing.T) {
 	if len(cands) != 2 || cands[0].Channel.Name != "resp-only" || cands[0].Mode != model.ForwardNativePassthrough {
 		t.Fatalf("responses 入站候选 = %+v", cands)
 	}
-	if cands[1].Mode != model.ForwardConverted {
-		t.Errorf("chat-ch 应为转换候选: %+v", cands[1])
+	if cands[0].UpstreamProtocol != model.ProtocolResponses {
+		t.Errorf("原生候选 upstream_protocol = %s, want responses", cands[0].UpstreamProtocol)
+	}
+	if cands[1].Mode != model.ForwardConverted || cands[1].UpstreamProtocol != model.ProtocolChatCompletions {
+		t.Errorf("chat-ch 应为 responses -> chat 的转换候选: %+v", cands[1])
+	}
+}
+
+func TestPreferredInboundProtocolsUsesHighestPriorityNativeChannel(t *testing.T) {
+	channels := []model.Channel{
+		{
+			Name: "chat-first", Provider: model.ProviderOpenAICompatible, Models: "m",
+			Protocols: "chat_completions", Priority: 10, Weight: 1, Status: model.ChannelEnabled,
+		},
+		{
+			Name: "responses-second", Provider: model.ProviderOpenAICompatible, Models: "m",
+			Protocols: "responses", Priority: 20, Weight: 1, Status: model.ChannelEnabled,
+		},
+	}
+	got := PreferredInboundProtocols(channels, "m", nil)
+	if len(got) != 2 || got[0] != model.ProtocolChatCompletions || got[1] != model.ProtocolResponses {
+		t.Fatalf("protocols = %v", got)
+	}
+}
+
+func TestPreferredInboundProtocolsNoExplicitProtocolFallsBack(t *testing.T) {
+	channels := []model.Channel{{
+		Name: "legacy", Provider: model.ProviderOpenAICompatible, Models: "m",
+		Weight: 1, Status: model.ChannelEnabled,
+	}}
+	if got := PreferredInboundProtocols(channels, "m", nil); len(got) != 0 {
+		t.Fatalf("legacy channel protocols = %v, want empty fallback", got)
 	}
 }

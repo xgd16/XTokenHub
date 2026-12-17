@@ -133,6 +133,20 @@ func (e *Executor) AvailableModels(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
+// PreferredInboundProtocols 为内部补全选择已有原生渠道的入站协议。调用它可避免
+// 内部任务固定写死 protocol 后走不必要的转换，同时仍复用正常模型路由。
+func (e *Executor) PreferredInboundProtocols(ctx context.Context, modelName string) ([]model.Protocol, error) {
+	channels, err := e.channels.ListEnabled(ctx)
+	if err != nil {
+		return nil, err
+	}
+	group, err := e.lookupGroup(ctx, modelName)
+	if err != nil {
+		return nil, err
+	}
+	return PreferredInboundProtocols(channels, modelName, group), nil
+}
+
 // Handle 处理请求并将上游响应写到 w；完成后落库并推送事件。
 // 失败处理契约：在向客户端写出任何字节之前失败 -> 尝试下一候选（failover）；
 // 已开始写出后失败 -> 终止，记录错误日志。
@@ -196,6 +210,7 @@ loop:
 		attempt.ChannelID = cand.Channel.ID
 		attempt.ChannelName = cand.Channel.Name
 		attempt.ForwardMode = cand.Mode
+		attempt.UpstreamProtocol = candidateUpstreamProtocol(cand, req.Protocol)
 		// 分组路由时记录实际使用的成员模型（请求日志的 Model 始终等于发往上游的模型）
 		if cand.UpstreamModel != "" {
 			attempt.Model = cand.UpstreamModel
@@ -313,11 +328,7 @@ func withModel(body []byte, name string) []byte {
 // 返回 error 仅表示"可 failover 的失败"；完成回写（含错误回传）返回 nil。
 func (e *Executor) handleNonStream(ctx context.Context, w http.ResponseWriter, req *Request, cand Candidate, log *model.RequestLog, start time.Time) error {
 	ch := cand.Channel
-	up := upstreamProtoFor(ch, req.Protocol)
-	if cand.Mode == model.ForwardNativePassthrough {
-		// 透传：上游协议 = 入站协议（端点/请求体/响应解析一致）
-		up = req.Protocol
-	}
+	up := candidateUpstreamProtocol(cand, req.Protocol)
 	upModel := upstreamModelOf(cand, req)
 
 	var upstreamBody []byte
@@ -407,12 +418,7 @@ func (e *Executor) handleNonStream(ctx context.Context, w http.ResponseWriter, r
 // 返回 error 仅表示"写出前的失败（可 failover）"；一旦开始写出，内部自行收尾。
 func (e *Executor) handleStream(ctx context.Context, w http.ResponseWriter, req *Request, cand Candidate, log *model.RequestLog, start time.Time) error {
 	ch := cand.Channel
-	up := upstreamProtoFor(ch, req.Protocol)
-	if cand.Mode == model.ForwardNativePassthrough {
-		// 透传：上游协议 = 入站协议。否则 openai 兼容渠道会被恒定为 chat_completions，
-		// 导致 responses 请求体被发到 /v1/chat/completions（上游按 chat schema 解析报错）。
-		up = req.Protocol
-	}
+	up := candidateUpstreamProtocol(cand, req.Protocol)
 	upModel := upstreamModelOf(cand, req)
 
 	var upstreamBody []byte
@@ -459,7 +465,7 @@ func (e *Executor) handleStream(ctx context.Context, w http.ResponseWriter, req 
 	if cand.Mode == model.ForwardNativePassthrough {
 		parser = provider.NewStreamParser(up)
 	} else {
-		converter, err = provider.NewStreamConverter(req.Protocol, up)
+		converter, err = provider.NewStreamConverterForModel(req.Protocol, up, req.Params.Model)
 		if err != nil {
 			// 构造转换器失败属配置问题，但已 committed：收尾落库
 			log.Error = truncate("流式转换构造失败: "+err.Error(), 900)
@@ -699,19 +705,18 @@ func (e *Executor) finish(ctx context.Context, log *model.RequestLog) {
 // 例：仅声明 responses 的渠道被 chat/messages 客户端选中时返回 responses，
 // 由 WriteUpstreamRequest 给出"不支持 responses 上游"的明确错误。
 func upstreamProtoFor(ch *model.Channel, inbound model.Protocol) model.Protocol {
-	if len(ch.NativeProtocols()) > 0 {
-		for _, p := range []model.Protocol{
-			model.ProtocolChatCompletions, model.ProtocolMessages, model.ProtocolResponses,
-		} {
-			if p != inbound && ch.IsNative(p) {
-				return p
-			}
-		}
+	return ch.ConvertedUpstreamProtocol(inbound)
+}
+
+// candidateUpstreamProtocol 候选实际使用的上游协议；候选未预填时按透传/转换规则兜底。
+func candidateUpstreamProtocol(cand Candidate, inbound model.Protocol) model.Protocol {
+	if cand.UpstreamProtocol != "" {
+		return cand.UpstreamProtocol
 	}
-	if ch.Provider == model.ProviderAnthropic {
-		return model.ProtocolMessages
+	if cand.Mode == model.ForwardNativePassthrough {
+		return inbound
 	}
-	return model.ProtocolChatCompletions
+	return upstreamProtoFor(cand.Channel, inbound)
 }
 
 func isSuccessStatus(code int) bool { return code >= 200 && code < 300 }

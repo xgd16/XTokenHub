@@ -246,8 +246,8 @@ func TestParseUpstreamResponseErrors(t *testing.T) {
 	if _, err := provider.ParseUpstreamResponse(model.ProtocolChatCompletions, []byte(`broken`)); err == nil {
 		t.Error("非法 JSON 应报错")
 	}
-	if _, err := provider.ParseUpstreamResponse(model.ProtocolResponses, []byte(`{}`)); err == nil {
-		t.Error("responses 上游不支持解析应报错")
+	if _, err := provider.ParseUpstreamResponse(model.ProtocolResponses, []byte(`broken`)); err == nil {
+		t.Error("responses 上游非法 JSON 应报错")
 	}
 }
 

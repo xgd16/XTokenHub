@@ -38,6 +38,28 @@ func TestChannelProtocolsRoundtrip(t *testing.T) {
 	}
 }
 
+func TestConvertedUpstreamProtocol(t *testing.T) {
+	tests := []struct {
+		name    string
+		ch      model.Channel
+		inbound model.Protocol
+		want    model.Protocol
+	}{
+		{"chat 渠道承接 messages", model.Channel{Provider: model.ProviderOpenAICompatible, Protocols: "chat_completions"}, model.ProtocolMessages, model.ProtocolChatCompletions},
+		{"双协议优先 chat", model.Channel{Provider: model.ProviderOpenAICompatible, Protocols: "chat_completions,responses"}, model.ProtocolMessages, model.ProtocolChatCompletions},
+		{"messages 渠道承接 chat", model.Channel{Provider: model.ProviderAnthropic, Protocols: "messages"}, model.ProtocolChatCompletions, model.ProtocolMessages},
+		{"未探测 OpenAI 回退 chat", model.Channel{Provider: model.ProviderOpenAICompatible}, model.ProtocolMessages, model.ProtocolChatCompletions},
+		{"未探测 Anthropic 回退 messages", model.Channel{Provider: model.ProviderAnthropic}, model.ProtocolChatCompletions, model.ProtocolMessages},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.ch.ConvertedUpstreamProtocol(tt.inbound); got != tt.want {
+				t.Errorf("ConvertedUpstreamProtocol(%s) = %s, want %s", tt.inbound, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestSupportsModel(t *testing.T) {
 	tests := []struct {
 		name   string

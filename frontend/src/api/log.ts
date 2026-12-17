@@ -5,6 +5,8 @@ export interface RequestLog {
   req_id?: number // 进程内请求序号：仅在实时推送里出现，进行中/完成配对用
   created_at: string
   protocol: string
+  /** 实际上游协议；转换请求用于展示 messages → chat_completions */
+  upstream_protocol?: string
   forward_mode: string
   channel_id: number
   channel_name: string

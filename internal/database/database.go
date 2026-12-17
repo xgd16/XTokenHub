@@ -133,6 +133,9 @@ func Migrate(db *gorm.DB) error {
 			return fmt.Errorf("clear legacy request params: %w", err)
 		}
 	}
+	if err := backfillRequestUpstreamProtocols(db); err != nil {
+		return fmt.Errorf("backfill upstream_protocol: %w", err)
+	}
 	if err := ensureMemoryFTS(db); err != nil {
 		return err
 	}
@@ -150,6 +153,59 @@ func clearLegacyRequestSnapshots(db *gorm.DB) error {
 		return db.Exec("UPDATE request_logs SET request_params = '', request_params_truncated = 0 WHERE (request_params IS NOT NULL AND request_params <> '') OR (request_params_truncated IS NOT NULL AND request_params_truncated <> 0)").Error
 	}
 	return db.Exec("UPDATE request_logs SET request_params = '' WHERE request_params IS NOT NULL AND request_params <> ''").Error
+}
+
+// backfillRequestUpstreamProtocols 为新增 upstream_protocol 列的历史日志补快照：
+// 透传行直接等于入站协议；转换行按当前渠道配置推算目标协议，渠道已删除则保留空值。
+func backfillRequestUpstreamProtocols(db *gorm.DB) error {
+	const missing = "(upstream_protocol IS NULL OR upstream_protocol = '')"
+	if err := db.Model(&model.RequestLog{}).
+		Where("forward_mode = ? AND "+missing, model.ForwardNativePassthrough).
+		Update("upstream_protocol", gorm.Expr("protocol")).Error; err != nil {
+		return err
+	}
+
+	var rows []struct {
+		ID        int64
+		Protocol  model.Protocol
+		ChannelID int64
+	}
+	if err := db.Model(&model.RequestLog{}).
+		Select("id, protocol, channel_id").
+		Where("forward_mode = ? AND "+missing, model.ForwardConverted).
+		Find(&rows).Error; err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+
+	var channels []model.Channel
+	if err := db.Select("id, provider, protocols").Find(&channels).Error; err != nil {
+		return err
+	}
+	byID := make(map[int64]model.Channel, len(channels))
+	for i := range channels {
+		byID[channels[i].ID] = channels[i]
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		for _, row := range rows {
+			ch, ok := byID[row.ChannelID]
+			if !ok {
+				continue
+			}
+			target := ch.ConvertedUpstreamProtocol(row.Protocol)
+			if target == "" {
+				continue
+			}
+			if err := tx.Model(&model.RequestLog{}).
+				Where("id = ?", row.ID).
+				UpdateColumn("upstream_protocol", target).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // ensureMemoryFTS 建立记忆库全文索引虚表（AutoMigrate 无法创建虚拟表，用幂等 DDL 补）。

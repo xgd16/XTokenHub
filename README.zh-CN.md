@@ -75,7 +75,7 @@ internal/tests/      全部单元测试（按模块镜像组织，外部测试�
 3. **请求路由**：按模型筛选启用渠道 -> **优先原生渠道（零转换透传）** -> 无原生渠道才走协议转换 -> priority 升序 + weight 加权随机 -> 失败自动 failover（网络错误 / 401 / 403 / 408 / 429 / 5xx）；
 4. **计量统计**：优先解析上游 usage（OpenAI 流式自动加 `stream_options.include_usage`；Anthropic 取 `message_start`/`message_delta` 事件）；上游未报告时用本地启发式估算兜底；缓存命中率由 `cached_tokens`（OpenAI）/ `cache_read_input_tokens`（Anthropic）计算；每笔请求落 `request_logs` 并经 WebSocket 实时推送前端。
 
-协议转换矩阵（兜底路径，v1 聚焦文本对话 + 常用采样参数；工具调用/多模态仅在透传路径保证完整）：
+协议转换矩阵（兜底路径，支持文本对话、图片输入（base64 / URL，含用户消息与工具结果）、`thinking` / `reasoning_content` 工具多轮回传、客户端函数工具调用、常用采样参数、流式事件生命周期与跨协议 usage 口径；`cache_control`、文档/音频、Responses 内置工具、厂家服务端工具及自定义工具调用格式仅在透传路径保证完整）：
 
 | 入站 \ 上游 | openai_compatible | anthropic |
 |---|---|---|
@@ -100,7 +100,7 @@ internal/tests/      全部单元测试（按模块镜像组织，外部测试�
 - **每日 Token 趋势图**：近 7 日 / 近 30 日切换，多模型平滑曲线（按日 × 模型聚合，前 6 名 + 其他）；
 - **模型用量环图**：与趋势图同数据源、同色板，环心为区间总 token，图例含占比与用量；
 - **图表交互**：趋势图悬浮出十字准线与当日各模型明细，环图悬浮加粗扇区并在中心切换占比、图例同步高亮，热力图悬浮显示当日 token；
-- 实时请求流：按调用方会话（入站 `X-Session-Id` 头，落库为 `session_id`）自动合并为会话行，汇总请求数 / token / 缓存命中 / 耗时等综合值，点击行首箭头展开该会话的请求级明细；未携带会话头的调用方保持单行展示，每行「查看头」可查看该请求的完整入站请求头（`request_headers`）。
+- 实时请求流：按调用方会话（入站 `X-Session-Id` 头，落库为 `session_id`）自动合并为会话行，汇总请求数 / token / 缓存命中 / 耗时等综合值，点击行首箭头展开该会话的请求级明细；未携带会话头的调用方保持单行展示，每行「查看头」可查看该请求的完整入站请求头（`request_headers`）。协议列会为转换请求显示 `messages → chat` 形式的入站/实际上游路径，悬浮可看协议全称。
 
 ## 花费统计与预计
 
@@ -119,7 +119,7 @@ internal/tests/      全部单元测试（按模块镜像组织，外部测试�
 - **OpenAI 系**（`chat_completions` / `responses`）：`prompt_tokens` 已包含缓存命中，未命中部分 = `prompt − cached`，且不单独计缓存写；
 - **Anthropic 系**（`messages`）：`input_tokens` 不含缓存读写，缓存读与实际写入各自单独计费。
 
-因此费用必须在**网关写入时**计算并落库——落库字段只有入站协议，协议转换（如 chat 入站转 messages 上游）后无法再还原上游口径；日志里的 `usage_style` 记录了当时所用的口径，`price_period` 记录了命中的计价时段（`peak` / `off_peak`），均供审计与重算使用。
+因此费用必须在**网关写入时**计算并落库——日志里的 `usage_style` 记录了当时所用的上游口径，`price_period` 记录了命中的计价时段（`peak` / `off_peak`），均供审计与重算使用；`protocol` / `upstream_protocol` 同时保留入站与实际上游协议快照。
 
 费率换算：公开价格表以「每百万 token」报价，本地按「单 token」存储，设置页表单同样按百万 token 录入。国内的「缓存命中」价即本项目的**缓存读**价（如 DeepSeek 空闲 0.02、高峰 0.04 元/百万）；**缓存读留空（0）时会回退为输入价**（与公开价格表口径一致），在缓存命中率高的场景会显著**高估**费用（命中 token 会被按贵得多的输入价计费），设置页编辑弹窗对此有明确提示。
 
@@ -412,7 +412,7 @@ cd frontend && pnpm test:run   # Vitest（WS 重连/退避、格式化、数据�
 
 ## 已知边界
 
-- 转换路径仅支持文本对话（工具调用、多模态、cache_control 等复杂载荷请使用原生透传渠道）；
+- 转换路径支持文本对话、图片输入与客户端函数工具调用（含并行工具标志与 strict schema 标志），并可在 Chat 与 Anthropic 协议间往返 `reasoning_content` / `thinking` 块以支持工具多轮调用；`cache_control`、文档/音频、Responses 内置工具、厂家服务端工具及自定义工具调用格式仍需使用原生透传渠道；
 - 余额查询支持 DeepSeek（官方接口）、小米 MiMo（网页 Cookie，约一天失效）与 OpenCode Go 额度；智谱 Coding 套餐用量（未文档化的窗口百分比）与 OpenCode Zen 按量付费余额未接入；Go 的用量/目录接口同样未公开，已集中封装在 `internal/provider/opencode_go.go`，上游改版只需改这一处；
 - 本地 token 估算为启发式（CJK ≈ 1.5 字/token，拉丁 ≈ 4 字/token），仅作上游未报告 usage 时的兜底；
 - 网关 API Key 已支持（鉴权 + 按调用方统计，见「网关鉴权与按调用方统计」）；管理端 `/api/v1` 仍无登录认证，自托管内网使用场景请自行做好网络隔离；密钥明文存储（与渠道厂家 key 一致）；

@@ -158,6 +158,12 @@ func TestRawToStringsInvalid(t *testing.T) {
 	if got := rawToStrings(nil); got != nil {
 		t.Errorf("rawToStrings(nil) = %v", got)
 	}
+	if got := rawToStrings([]byte(`null`)); got != nil {
+		t.Errorf("rawToStrings(null) = %v", got)
+	}
+	if got := rawToStrings([]byte(`""`)); got != nil {
+		t.Errorf("rawToStrings(empty string) = %v", got)
+	}
 }
 
 func TestWriteAnthropicUpstreamMinimal(t *testing.T) {
@@ -176,8 +182,8 @@ func TestWriteAnthropicUpstreamMinimal(t *testing.T) {
 	}
 }
 
-func TestStreamUpstreamFinishPassthrough(t *testing.T) {
-	// 未知结束原因原样透传；tool_use 归一为 tool_calls
+func TestStreamUpstreamFinishMapping(t *testing.T) {
+	// 三协议结束原因归一为 OpenAI Chat 语义
 	c := &chatChunkConverter{parser: NewStreamParser(model.ProtocolMessages)}
 	c.parser.Feed([]byte(`{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`))
 	if got := c.upstreamFinish(); got != "tool_calls" {
@@ -185,8 +191,8 @@ func TestStreamUpstreamFinishPassthrough(t *testing.T) {
 	}
 	c2 := &chatChunkConverter{parser: NewStreamParser(model.ProtocolMessages)}
 	c2.parser.Feed([]byte(`{"type":"message_delta","delta":{"stop_reason":"pause_turn"}}`))
-	if got := c2.upstreamFinish(); got != "pause_turn" {
-		t.Errorf("未知原因应透传, got %q", got)
+	if got := c2.upstreamFinish(); got != "stop" {
+		t.Errorf("pause_turn → %q, want stop", got)
 	}
 	c3 := &chatChunkConverter{parser: NewStreamParser(model.ProtocolMessages)}
 	c3.parser.Feed([]byte(`{"type":"message_delta","delta":{"stop_reason":"stop_sequence"}}`))
@@ -196,14 +202,14 @@ func TestStreamUpstreamFinishPassthrough(t *testing.T) {
 }
 
 func TestChatConverterFinishBlockShape(t *testing.T) {
-	// finish 块 delta 为空对象且带 finish_reason；无 finish 时 finish_reason 缺省
+	// 非结束块也显式带 finish_reason:null / logprobs:null，符合官方 chunk 形态
 	c := &chatChunkConverter{parser: NewStreamParser(model.ProtocolChatCompletions), id: "i", model: "m"}
-	blk := c.chunk("", nil, nil)
+	blk := c.chunk("", nil)
 	var m map[string]any
 	json.Unmarshal(blk, &m)
 	ch := m["choices"].([]any)[0].(map[string]any)
-	if _, has := ch["finish_reason"]; has {
-		t.Errorf("无 finish 时不应带 finish_reason: %v", ch)
+	if v, has := ch["finish_reason"]; !has || v != nil {
+		t.Errorf("非结束块应带 finish_reason:null: %v", ch)
 	}
 	if _, has := ch["delta"]; !has {
 		t.Errorf("delta 字段应始终存在")
@@ -213,9 +219,7 @@ func TestChatConverterFinishBlockShape(t *testing.T) {
 func TestUpstreamUsageResponsesInputDetails(t *testing.T) {
 	// responses/messages usage 携带 input_tokens_details.cached_tokens
 	u := upstreamUsage{InputTokens: i64(9), OutputTokens: i64(1),
-		InputDetails: &struct {
-			CachedTokens *int64 `json:"cached_tokens"`
-		}{CachedTokens: i64(6)}}
+		InputDetails: &upstreamUsageDetails{CachedTokens: i64(6)}}
 	got := u.toUsage()
 	if got.CachedTokens != 6 {
 		t.Errorf("cached = %d, want 6", got.CachedTokens)

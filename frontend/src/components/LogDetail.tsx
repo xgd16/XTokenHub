@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import type { RequestLog } from '../api/log'
-import { compactCN, duration, modeShort, percent, protocolShort, tokenSpeed } from '../utils/format'
+import { compactCN, duration, modeShort, percent, protocolRoute, tokenSpeed } from '../utils/format'
 
 /** 通用键值详情行（移动端表格展开行用）。 */
 export function DetailRows({ rows }: { rows: [string, ReactNode][] }) {
@@ -39,7 +39,7 @@ export function RequestHeaders({ raw }: { raw: string }) {
 /** 请求详情键值对（移动端表格展开行用；pending 为 true 时显示进行中状态）。 */
 export default function LogDetail({ r, pending }: { r: RequestLog; pending?: boolean }) {
   const rows: [string, string][] = [
-    ['协议', protocolShort(r.protocol)],
+    ['协议', protocolRoute(r)],
     ['模式', r.forward_mode ? modeShort(r.forward_mode) : '—'],
     ['渠道', r.channel_name || '—'],
     ['调用方', r.key_name || '（匿名）'],

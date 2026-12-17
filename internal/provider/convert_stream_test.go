@@ -25,9 +25,7 @@ func TestUsageNormalize(t *testing.T) {
 func TestUpstreamUsageToUsageBranches(t *testing.T) {
 	// openai chat 字段分支
 	u := upstreamUsage{PromptTokens: i64(1), CompletionTokens: i64(2), TotalTokens: i64(3),
-		PromptDetails: &struct {
-			CachedTokens *int64 `json:"cached_tokens"`
-		}{CachedTokens: i64(5)}}
+		PromptDetails: &upstreamUsageDetails{CachedTokens: i64(5)}}
 	got := u.toUsage()
 	if got.PromptTokens != 1 || got.CompletionTokens != 2 || got.CachedTokens != 5 {
 		t.Errorf("openai 分支 = %+v", got)
@@ -656,17 +654,19 @@ func TestStreamRoundTripTextIntegrity(t *testing.T) {
 // ---------- mock parser：覆盖防御分支 ----------
 
 type mockStreamParser struct {
-	err    error
-	text   string
-	usage  Usage
-	has    bool
-	finish string
+	err       error
+	text      string
+	reasoning string
+	usage     Usage
+	has       bool
+	finish    string
 }
 
 func (m *mockStreamParser) Feed([]byte) error    { return m.err }
 func (m *mockStreamParser) Usage() (Usage, bool) { return m.usage, m.has }
 func (m *mockStreamParser) Text() string         { return m.text }
 func (m *mockStreamParser) ArgsText() string     { return "" }
+func (m *mockStreamParser) Reasoning() string    { return m.reasoning }
 func (m *mockStreamParser) FinishReason() string { return m.finish }
 
 func TestStreamConverterParserErrorPropagates(t *testing.T) {
@@ -697,20 +697,25 @@ func TestStreamFinalizeFlushesPendingText(t *testing.T) {
 	a := &anthropicEventConverter{streamConvBase: streamConvBase{parser: &mockStreamParser{text: "tail"}}}
 	outA, _ := a.Finalize()
 	var ev map[string]any
-	json.Unmarshal(outA[0], &ev)
+	// 未收到 Feed 时也要补齐 message_start，文本增量随后经惰性 text block 输出。
+	json.Unmarshal(outA[2], &ev)
 	if ev["type"] != "content_block_delta" || ev["delta"].(map[string]any)["text"] != "tail" {
 		t.Errorf("anthropic Finalize 应冲刷 pending: %v", ev)
 	}
 
 	r := &responsesEventConverter{streamConvBase: streamConvBase{parser: &mockStreamParser{text: "tail"}}}
 	outR, _ := r.Finalize()
-	// 惰性 message 条目：out[0] 为条目宣告，随后的 output_text.delta 冲刷残余文本
+	// created -> in_progress -> output_item.added -> content_part.added -> delta
 	var evR map[string]any
 	json.Unmarshal(outR[0], &evR)
-	if evR["type"] != "response.output_item.added" {
-		t.Errorf("responses Finalize 应先宣告 message 条目: %v", evR)
+	if evR["type"] != "response.created" {
+		t.Errorf("responses Finalize 应先宣告 response.created: %v", evR)
 	}
-	json.Unmarshal(outR[1], &evR)
+	json.Unmarshal(outR[3], &evR)
+	if evR["type"] != "response.content_part.added" {
+		t.Errorf("responses Finalize 应先宣告 content_part: %v", evR)
+	}
+	json.Unmarshal(outR[4], &evR)
 	if evR["type"] != "response.output_text.delta" || evR["delta"] != "tail" {
 		t.Errorf("responses Finalize 应冲刷 pending: %v", evR)
 	}
@@ -876,6 +881,20 @@ func TestStreamToolsChatToResponses(t *testing.T) {
 	if !strings.Contains(out, `"{\"city\":\"北京\"}"`) {
 		t.Errorf("参数未完整汇聚: %s", out)
 	}
+	sawArgsDone := false
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		var ev map[string]any
+		if json.Unmarshal([]byte(line), &ev) != nil || ev["type"] != "response.function_call_arguments.done" {
+			continue
+		}
+		sawArgsDone = true
+		if ev["name"] != "get_weather" {
+			t.Errorf("arguments.done 缺函数名: %v", ev)
+		}
+	}
+	if !sawArgsDone {
+		t.Errorf("缺 arguments.done 事件: %s", out)
+	}
 	// 有文本：message 条目也应存在
 	if !strings.Contains(out, `"msg_0"`) {
 		t.Errorf("有文本时应含 message 条目: %s", out)
@@ -951,5 +970,443 @@ func TestStreamToolsResponsesToChatPureToolCall(t *testing.T) {
 	}
 	if strings.Contains(out, `"content":"`) {
 		t.Errorf("纯工具调用不应产生文本 content: %s", out)
+	}
+}
+
+func TestAnthropicStreamParallelToolsAreSequential(t *testing.T) {
+	// Chat 上游的并行工具参数可以交错到达；Anthropic content block 必须严格
+	// start -> delta* -> stop，因此应先聚合再按块顺序输出且不产生空文本块。
+	c, err := NewStreamConverter(model.ProtocolMessages, model.ProtocolChatCompletions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := joinFeed(t, c, []string{
+		`{"id":"c1","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"f1","arguments":"{\"a\":"}}]}}]}`,
+		`{"id":"c1","model":"m","choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_2","function":{"name":"f2","arguments":"{\"b\":"}}]}}]}`,
+		`{"id":"c1","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}}]}`,
+		`{"id":"c1","model":"m","choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"2}"}}]}}]}`,
+		`{"id":"c1","model":"m","choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+		`{"id":"c1","usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}`,
+	})
+	activeIdx := int64(-1)
+	activeID := ""
+	toolNames := map[string]string{}
+	toolArgs := map[string]string{}
+	var stopReason string
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		var ev map[string]any
+		if json.Unmarshal([]byte(line), &ev) != nil {
+			continue
+		}
+		typ, _ := ev["type"].(string)
+		switch typ {
+		case "content_block_start":
+			if activeIdx >= 0 {
+				t.Fatalf("content block 尚未闭合就开启新块: %s", out)
+			}
+			idx, _ := ev["index"].(float64)
+			activeIdx = int64(idx)
+			block := ev["content_block"].(map[string]any)
+			if block["type"] == "text" {
+				t.Fatalf("纯工具调用不应产生空 text block: %s", out)
+			}
+			if block["type"] == "tool_use" {
+				activeID, _ = block["id"].(string)
+				toolNames[activeID], _ = block["name"].(string)
+			}
+		case "content_block_delta":
+			idx, _ := ev["index"].(float64)
+			if int64(idx) != activeIdx {
+				t.Fatalf("delta 写入已关闭/非当前块: %s", out)
+			}
+			delta := ev["delta"].(map[string]any)
+			if delta["type"] == "input_json_delta" {
+				toolArgs[activeID] += delta["partial_json"].(string)
+			}
+		case "content_block_stop":
+			idx, _ := ev["index"].(float64)
+			if int64(idx) != activeIdx {
+				t.Fatalf("stop index=%v active=%d", idx, activeIdx)
+			}
+			activeIdx = -1
+			activeID = ""
+		case "message_delta":
+			delta := ev["delta"].(map[string]any)
+			stopReason, _ = delta["stop_reason"].(string)
+		}
+	}
+	if toolNames["call_1"] != "f1" || toolNames["call_2"] != "f2" {
+		t.Errorf("tool names = %v", toolNames)
+	}
+	if toolArgs["call_1"] != `{"a":1}` || toolArgs["call_2"] != `{"b":2}` {
+		t.Errorf("tool args = %v", toolArgs)
+	}
+	if stopReason != "tool_use" {
+		t.Errorf("stop_reason = %q, want tool_use", stopReason)
+	}
+}
+
+func TestChatStreamRoleUsageChunkAndUsageSemantics(t *testing.T) {
+	c, err := NewStreamConverter(model.ProtocolChatCompletions, model.ProtocolMessages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := []string{
+		`{"type":"message_start","message":{"id":"msg_1","model":"claude","usage":{"input_tokens":20,"cache_read_input_tokens":5,"cache_creation_input_tokens":2}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}`,
+		`{"type":"message_stop"}`,
+	}
+	var chunks [][]byte
+	for _, ev := range events {
+		part, err := c.Feed([]byte(ev))
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunks = append(chunks, part...)
+	}
+	done, rawUsage := c.Finalize()
+	chunks = append(chunks, done...)
+	if rawUsage.PromptTokens != 20 || rawUsage.CompletionTokens != 3 ||
+		rawUsage.CachedTokens != 5 || rawUsage.CacheWriteTokens != 2 {
+		t.Fatalf("返回给日志的 usage 应保持上游原值: %+v", rawUsage)
+	}
+	sawRole := false
+	sawUsage := false
+	for _, chunk := range chunks {
+		if string(chunk) == "[DONE]" {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal(chunk, &m); err != nil {
+			t.Fatal(err)
+		}
+		choices := m["choices"].([]any)
+		if len(choices) == 0 {
+			u := m["usage"].(map[string]any)
+			if u["prompt_tokens"] != float64(27) || u["completion_tokens"] != float64(3) ||
+				u["total_tokens"] != float64(30) {
+				t.Errorf("客户端 usage 口径错误: %v", u)
+			}
+			details := u["prompt_tokens_details"].(map[string]any)
+			if details["cached_tokens"] != float64(5) || details["cache_write_tokens"] != float64(2) {
+				t.Errorf("客户端 usage 明细错误: %v", details)
+			}
+			sawUsage = true
+			continue
+		}
+		delta := choices[0].(map[string]any)["delta"].(map[string]any)
+		if delta["role"] == "assistant" {
+			sawRole = true
+		}
+	}
+	if !sawRole {
+		t.Error("首个 assistant 增量缺 role")
+	}
+	if !sawUsage {
+		t.Error("缺 choices=[] 的 usage 尾块")
+	}
+}
+
+func TestAnthropicMessageStartRequiredFields(t *testing.T) {
+	c, err := NewStreamConverter(model.ProtocolMessages, model.ProtocolChatCompletions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := c.Feed([]byte(`{"id":"c1","model":"m","choices":[{"delta":{"content":"x"}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ev map[string]any
+	json.Unmarshal(out[0], &ev)
+	if ev["type"] != "message_start" {
+		t.Fatalf("首事件 = %v", ev)
+	}
+	msg := ev["message"].(map[string]any)
+	for _, k := range []string{"id", "type", "role", "model", "content", "stop_reason", "stop_sequence", "usage"} {
+		if _, ok := msg[k]; !ok {
+			t.Errorf("message_start.message 缺字段 %s: %v", k, msg)
+		}
+	}
+	if msg["stop_reason"] != nil || msg["stop_sequence"] != nil {
+		t.Errorf("message_start 的 stop 字段应为 null: %v", msg)
+	}
+}
+
+func TestAnthropicStreamParserCumulativeUsage(t *testing.T) {
+	p := NewStreamParser(model.ProtocolMessages)
+	for _, ev := range []string{
+		`{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":2,"cache_creation_input_tokens":1}}}`,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":20,"cache_read_input_tokens":5,"cache_creation_input_tokens":3,"output_tokens":7}}`,
+	} {
+		if err := p.Feed([]byte(ev)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u, ok := p.Usage()
+	if !ok || u.PromptTokens != 20 || u.CompletionTokens != 7 ||
+		u.CachedTokens != 5 || u.CacheWriteTokens != 3 {
+		t.Errorf("message_delta 累计 usage 未覆盖更新: %+v ok=%v", u, ok)
+	}
+}
+
+func TestResponsesStreamIgnoresLeadingPing(t *testing.T) {
+	c, err := NewStreamConverter(model.ProtocolResponses, model.ProtocolMessages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := c.Feed([]byte(`{"type":"ping"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 0 {
+		t.Fatalf("ping 不应提前触发客户端生命周期: %s", out)
+	}
+	out, err = c.Feed([]byte(`{"type":"message_start","message":{"id":"msg_1","model":"claude"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created map[string]any
+	json.Unmarshal(out[0], &created)
+	resp := created["response"].(map[string]any)
+	if created["type"] != "response.created" || resp["id"] != "msg_1" || resp["model"] != "claude" {
+		t.Errorf("message_start 后才应创建 response 并携带真实 id/model: %v", created)
+	}
+}
+
+func TestOpenAIStreamParserResponsesIncomplete(t *testing.T) {
+	p := NewStreamParser(model.ProtocolResponses)
+	if err := p.Feed([]byte(`{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if p.FinishReason() != "length" {
+		t.Errorf("response.incomplete 应映射为 length，got %q", p.FinishReason())
+	}
+}
+
+func TestStreamConverterModelEchoesClientRequest(t *testing.T) {
+	cases := []struct {
+		in, up model.Protocol
+		events []string
+		check  func(map[string]any) string
+	}{
+		{
+			model.ProtocolChatCompletions, model.ProtocolMessages,
+			[]string{
+				`{"type":"message_start","message":{"id":"msg_1","model":"up-model","usage":{"input_tokens":1}}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}}`,
+				`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`,
+			},
+			func(m map[string]any) string { s, _ := m["model"].(string); return s },
+		},
+		{
+			model.ProtocolMessages, model.ProtocolChatCompletions,
+			[]string{
+				`{"id":"c1","model":"up-model","choices":[{"delta":{"content":"x"}}]}`,
+				`{"id":"c1","usage":{"prompt_tokens":1,"completion_tokens":1}}`,
+			},
+			func(m map[string]any) string {
+				msg, _ := m["message"].(map[string]any)
+				s, _ := msg["model"].(string)
+				return s
+			},
+		},
+		{
+			model.ProtocolResponses, model.ProtocolMessages,
+			[]string{
+				`{"type":"message_start","message":{"id":"msg_1","model":"up-model","usage":{"input_tokens":1}}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}}`,
+				`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`,
+			},
+			func(m map[string]any) string {
+				resp, _ := m["response"].(map[string]any)
+				s, _ := resp["model"].(string)
+				return s
+			},
+		},
+	}
+	for _, tc := range cases {
+		c, err := NewStreamConverterForModel(tc.in, tc.up, "client-model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := joinFeed(t, c, tc.events)
+		var first map[string]any
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			if json.Unmarshal([]byte(line), &first) == nil {
+				break
+			}
+		}
+		if got := tc.check(first); got != "client-model" {
+			t.Errorf("%s <- %s model = %q, want client-model", tc.in, tc.up, got)
+		}
+	}
+}
+
+func TestStreamChatReasoningToAnthropicThinkingAndTool(t *testing.T) {
+	c, err := NewStreamConverterForModel(model.ProtocolMessages, model.ProtocolChatCompletions, "deepseek-flash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events [][]byte
+	for _, chunk := range []string{
+		`{"id":"c1","model":"deepseek-flash","choices":[{"delta":{"role":"assistant","reasoning_content":"先思考"}}]}`,
+		`{"id":"c1","model":"deepseek-flash","choices":[{"delta":{"reasoning_content":"一下"}}]}`,
+		`{"id":"c1","model":"deepseek-flash","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":""}}]}}]}`,
+		`{"id":"c1","model":"deepseek-flash","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":\"上海\"}"}}]}}]}`,
+		`{"id":"c1","model":"deepseek-flash","choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+	} {
+		out, err := c.Feed([]byte(chunk))
+		if err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, out...)
+	}
+	tail, _ := c.Finalize()
+	events = append(events, tail...)
+
+	type streamEvent struct {
+		Type         string `json:"type"`
+		Index        int64  `json:"index"`
+		ContentBlock struct {
+			Type string `json:"type"`
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"content_block"`
+		Delta struct {
+			Type        string `json:"type"`
+			Thinking    string `json:"thinking"`
+			Signature   string `json:"signature"`
+			PartialJSON string `json:"partial_json"`
+			StopReason  string `json:"stop_reason"`
+		} `json:"delta"`
+	}
+	var (
+		blockTypes = map[int64]string{}
+		thinking   strings.Builder
+		toolArgs   strings.Builder
+		signature  string
+		stopReason string
+		blockOrder []string
+		sawStart   bool
+	)
+	for _, raw := range events {
+		var ev streamEvent
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			t.Fatalf("非法事件 %s: %v", raw, err)
+		}
+		switch ev.Type {
+		case "message_start":
+			sawStart = true
+			if !strings.Contains(string(raw), `"model":"deepseek-flash"`) {
+				t.Errorf("message_start 应回显客户端模型: %s", raw)
+			}
+		case "content_block_start":
+			blockTypes[ev.Index] = ev.ContentBlock.Type
+			blockOrder = append(blockOrder, ev.ContentBlock.Type)
+		case "content_block_delta":
+			switch ev.Delta.Type {
+			case "thinking_delta":
+				thinking.WriteString(ev.Delta.Thinking)
+			case "signature_delta":
+				signature = ev.Delta.Signature
+			case "input_json_delta":
+				toolArgs.WriteString(ev.Delta.PartialJSON)
+			}
+		case "message_delta":
+			stopReason = ev.Delta.StopReason
+		}
+	}
+	if !sawStart || thinking.String() != "先思考一下" || signature == "" {
+		t.Errorf("thinking 事件错误: start=%v thinking=%q signature=%q", sawStart, thinking.String(), signature)
+	}
+	if len(blockOrder) != 2 || blockOrder[0] != "thinking" || blockOrder[1] != "tool_use" ||
+		blockTypes[0] != "thinking" || blockTypes[1] != "tool_use" {
+		t.Errorf("内容块顺序错误: %v", blockOrder)
+	}
+	if toolArgs.String() != `{"city":"上海"}` || stopReason != "tool_use" {
+		t.Errorf("工具事件错误: args=%q stop=%q", toolArgs.String(), stopReason)
+	}
+	if strings.Contains(strings.Join(blockOrder, ","), "text") {
+		t.Errorf("纯工具响应不应产生空 text block: %v", blockOrder)
+	}
+}
+
+func TestStreamAnthropicThinkingToChatReasoning(t *testing.T) {
+	c, err := NewStreamConverterForModel(model.ProtocolChatCompletions, model.ProtocolMessages, "client-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events [][]byte
+	for _, ev := range []string{
+		`{"type":"message_start","message":{"id":"msg_1","model":"claude","usage":{"input_tokens":5}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"先想"}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"一下"}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"答案"}}`,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}`,
+		`{"type":"message_stop"}`,
+	} {
+		out, err := c.Feed([]byte(ev))
+		if err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, out...)
+	}
+	tail, _ := c.Finalize()
+	events = append(events, tail...)
+
+	var (
+		reasoning     strings.Builder
+		content       strings.Builder
+		reasoningSeen bool
+		contentSeen   bool
+		finishReason  string
+	)
+	for _, raw := range events {
+		if string(raw) == "[DONE]" {
+			continue
+		}
+		var chunk struct {
+			Model   string `json:"model"`
+			Choices []struct {
+				Delta struct {
+					ReasoningContent string `json:"reasoning_content"`
+					Content          string `json:"content"`
+				} `json:"delta"`
+				FinishReason string `json:"finish_reason"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal(raw, &chunk); err != nil {
+			t.Fatalf("非法 chunk %s: %v", raw, err)
+		}
+		if chunk.Model != "client-model" {
+			t.Errorf("model = %q", chunk.Model)
+		}
+		for _, ch := range chunk.Choices {
+			if ch.Delta.ReasoningContent != "" {
+				if contentSeen {
+					t.Error("reasoning_content 不应出现在正文之后")
+				}
+				reasoningSeen = true
+				reasoning.WriteString(ch.Delta.ReasoningContent)
+			}
+			if ch.Delta.Content != "" {
+				contentSeen = true
+				content.WriteString(ch.Delta.Content)
+			}
+			if ch.FinishReason != "" {
+				finishReason = ch.FinishReason
+			}
+		}
+	}
+	if !reasoningSeen || reasoning.String() != "先想一下" || !contentSeen || content.String() != "答案" {
+		t.Errorf("chat 流式 thinking 转换错误: reasoning=%q content=%q", reasoning.String(), content.String())
+	}
+	if finishReason != "stop" {
+		t.Errorf("finish_reason = %q", finishReason)
 	}
 }

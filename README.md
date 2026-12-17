@@ -75,7 +75,7 @@ internal/tests/      All unit tests (mirrors module layout, external test packag
 3. **Request routing**: filter enabled channels by model -> **prefer native channels (zero-conversion passthrough)** -> only fall back to protocol conversion if no native channel exists -> priority ascending + weighted random by weight -> automatic failover on failure (network errors / 401 / 403 / 408 / 429 / 5xx);
 4. **Metering & stats**: parse upstream usage first (`stream_options.include_usage` is added automatically for OpenAI streaming; Anthropic uses `message_start`/`message_delta` events); when upstream doesn't report usage, a local heuristic estimation kicks in. Cache hit rate is computed from `cached_tokens` (OpenAI) / `cache_read_input_tokens` (Anthropic); every request is written to `request_logs` and pushed to the frontend in real time via WebSocket.
 
-Protocol conversion matrix (fallback path; v1 focuses on text chat + common sampling params; tool calls / multimodal are only guaranteed on the passthrough path):
+Protocol conversion matrix (fallback path; covers text chat, image input (base64 / URL, including user messages and tool results), `thinking` / `reasoning_content` round-tripping for multi-turn tool calls, function tool calls, common sampling params, streaming event lifecycles and cross-protocol usage conventions; cache_control, documents/audio, built-in/server tools and custom tools are only guaranteed on the passthrough path):
 
 | Inbound \ Upstream | openai_compatible | anthropic |
 |---|---|---|
@@ -100,7 +100,7 @@ Protocol conversion matrix (fallback path; v1 focuses on text chat + common samp
 - **Daily token trend**: switch between last 7 / 30 days, smoothed multi-model curves (day × model aggregation, top 6 + others);
 - **Model usage donut**: same data source and palette as the trend chart, total tokens for the range in the center, legend with share and usage;
 - **Chart interactions**: hovering the trend chart shows crosshairs and per-model breakdowns for the day; hovering the donut boldens the sector, switches the center to its share, and highlights the legend; hovering the heatmap shows that day's tokens;
-- Real-time request stream: rows are merged into sessions by caller (`X-Session-Id` inbound header, stored as `session_id`), summarizing request count / tokens / cache hit / latency; click a row's arrow to expand request-level details. Callers without a session header stay on a single row; each row has a "view headers" action showing the full inbound request headers (`request_headers`).
+- Real-time request stream: rows are merged into sessions by caller (`X-Session-Id` inbound header, stored as `session_id`), summarizing request count / tokens / cache hit / latency; click a row's arrow to expand request-level details. Callers without a session header stay on a single row; each row has a "view headers" action showing the full inbound request headers (`request_headers`). The protocol column shows converted requests as `messages → chat` (inbound → upstream), with full names on hover.
 
 ## Cost Tracking & Spend Forecast
 
@@ -119,7 +119,7 @@ Input tokens are split according to the upstream protocol's convention. The two 
 - **OpenAI-style** (`chat_completions` / `responses`): `prompt_tokens` already includes cache hits, so uncached input = `prompt − cached`, and cache writes are not billed separately.
 - **Anthropic-style** (`messages`): `input_tokens` excludes cache reads and writes, so cache reads and cache writes are billed on their own.
 
-This is why cost is computed and persisted **at gateway write time**: the stored row only carries the inbound protocol, so after a protocol conversion (e.g. a chat inbound request served by a messages upstream) the upstream convention can no longer be recovered. Two columns record what was used: `usage_style` (the convention) and `price_period` (`peak` / `off_peak`), both for auditing and recompute.
+This is why cost is computed and persisted **at gateway write time**: `usage_style` records the upstream convention used and `price_period` records the matched pricing window (`peak` / `off_peak`), both for auditing and recompute. `protocol` / `upstream_protocol` also snapshot the inbound and actual upstream protocols.
 
 Rates: public tables quote per million tokens while the database stores per single token; the Settings form takes per-million values. A Chinese provider's "cache hit" price is this project's **cache read** rate (e.g. DeepSeek: ¥0.04/M peak, ¥0.02/M off-peak). **Leaving cache read at 0 falls back to the input rate** (matching the public table's own behaviour), which markedly **overestimates** cost when the cache hit rate is high — cached tokens get billed at the much pricier input rate. The Settings editor warns about this explicitly.
 
@@ -413,7 +413,7 @@ cd frontend && pnpm test:run   # Vitest (WS reconnect/backoff, formatting, data 
 
 ## Known Limitations
 
-- The conversion path supports text chat only (tool calls, multimodal, cache_control and other complex payloads require native passthrough channels);
+- The conversion path supports text chat, image input and client-defined function tool calls (including parallel-tool flags and strict schema flags), and round-trips `reasoning_content` / `thinking` blocks between Chat and Anthropic protocols for multi-turn tool calls. `cache_control`, documents/audio, Responses built-in tools, provider server tools and custom tool-call formats still require native passthrough channels;
 - Balance queries support DeepSeek (official API), Xiaomi MiMo (web-cookie auth, expires in about a day) and OpenCode Go quotas; Zhipu Coding plan usage (undocumented window percentages) and OpenCode Zen pay-as-you-go balances are not integrated; Go quota endpoints are undocumented upstream and may change — the client isolates them in `internal/provider/opencode_go.go`;
 - Local token estimation is heuristic (CJK ≈ 1.5 chars/token, Latin ≈ 4 chars/token), only as a fallback when upstreams don't report usage;
 - Gateway API keys are supported (auth + per-caller stats, see above); the admin `/api/v1` still has no login auth — for self-hosted intranet use, apply your own network isolation. Keys are stored in plaintext (same as provider keys);

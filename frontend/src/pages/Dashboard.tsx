@@ -29,7 +29,7 @@ import {
 import { logApi, type RequestLog } from '../api/log'
 import { costApi, type CostForecast } from '../api/pricing'
 import { WS_EVENTS, useWsEvent, useWsReconnected } from '../api/ws'
-import { agentShort, compactCN, compactNumber, duration, durationLong, fullTime, hitRateColor, percent, protocolShort, timeOf, tokenSpeed } from '../utils/format'
+import { agentShort, compactCN, compactNumber, duration, durationLong, fullTime, hitRateColor, percent, protocolRoute, protocolRouteTitle, protocolShort, timeOf, tokenSpeed } from '../utils/format'
 import { mergeLiveEvents, mergeSessionViews, toBucketSeries, toDonut, toHeatmap, toModelRank, toModelTrend, toStatCards, toTrendSeries, type HeatMode, type LivePhase, type ModelRank, type SessionGroup } from '../utils/transform'
 import { useIsMobile } from '../utils/useIsMobile'
 import { useMoneyFormat } from '../utils/useMoneyFormat'
@@ -213,8 +213,12 @@ function requestColumns(isMobile: boolean, onHeaders: (r: RequestLog) => void): 
     {
       key: 'protocol',
       title: '协议',
-      width: 110,
-      render: (_, r) => <Tag color="cyan" style={{ background: 'transparent' }}>{protocolShort(r.protocol)}</Tag>,
+      width: isMobile ? 140 : 170,
+      render: (_, r) => (
+        <Tooltip title={protocolRouteTitle(r)}>
+          <Tag color="cyan" style={{ background: 'transparent' }}>{protocolRoute(r)}</Tag>
+        </Tooltip>
+      ),
     },
     {
       key: 'mode',
@@ -377,11 +381,13 @@ function sessionColumns(isMobile: boolean, onHeaders: (r: RequestLog) => void): 
     {
       key: 'protocol',
       title: '协议',
-      width: 110,
+      width: isMobile ? 140 : 170,
       render: (_, g) => {
-        const v = g.protocols.map(protocolShort).join('、') || '—'
+        const single = singleOf(g)
+        const v = single ? protocolRoute(single) : g.protocols.map(protocolShort).join('、') || '—'
+        const title = single ? protocolRouteTitle(single) : v
         return (
-          <Tooltip title={v}>
+          <Tooltip title={title}>
             <Tag color="cyan" style={{ background: 'transparent' }}>{v}</Tag>
           </Tooltip>
         )
@@ -665,7 +671,7 @@ const LiveFeedTable = memo(function LiveFeedTable(props: {
       dataSource={groups}
       pagination={false}
       size="small"
-      scroll={{ x: isMobile ? 1030 : 1590 }}
+      scroll={{ x: isMobile ? 1070 : 1670 }}
       rowClassName={rowClassName}
       expandable={expandable}
       columns={columns}

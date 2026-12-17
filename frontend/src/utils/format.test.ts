@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { compactCN, compactNumber, duration, durationLong, fullTime, hitRateColor, modeShort, percent, protocolShort, timeOf, tokenSpeed } from './format'
+import { compactCN, compactNumber, duration, durationLong, fullTime, hitRateColor, modeShort, percent, protocolRoute, protocolRouteTitle, protocolShort, timeOf, tokenSpeed } from './format'
 import { toModelRank, toStatCards, toTrendSeries } from './transform'
 import { parseCSV, nativeProtocolsOf, type Channel } from '../api/channel'
 
@@ -66,6 +66,24 @@ describe('format', () => {
     expect(protocolShort('messages')).toBe('messages')
     expect(modeShort('native_passthrough')).toBe('透传')
     expect(modeShort('converted')).toBe('转换')
+  })
+
+  it('protocolRoute 展示转换方向', () => {
+    expect(protocolRoute({ protocol: 'messages', upstream_protocol: 'chat_completions', forward_mode: 'converted' })).toBe(
+      'messages → chat',
+    )
+    expect(protocolRoute({ protocol: 'chat_completions', upstream_protocol: 'messages', forward_mode: 'converted' })).toBe(
+      'chat → messages',
+    )
+    // 透传不画箭头；历史转换日志缺少目标协议时退化为入站协议。
+    expect(protocolRoute({ protocol: 'messages', upstream_protocol: 'messages', forward_mode: 'native_passthrough' })).toBe(
+      'messages',
+    )
+    expect(protocolRoute({ protocol: 'messages', forward_mode: 'converted' })).toBe('messages')
+    expect(
+      protocolRouteTitle({ protocol: 'messages', upstream_protocol: 'chat_completions', forward_mode: 'converted' }),
+    ).toBe('Messages → Chat Completions')
+    expect(protocolRouteTitle({ protocol: 'messages', forward_mode: 'converted' })).toContain('历史日志未记录目标协议')
   })
 
   it('timeOf / fullTime 解析', () => {

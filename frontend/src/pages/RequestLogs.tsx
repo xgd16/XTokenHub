@@ -4,13 +4,13 @@ import type { TableColumnsType } from 'antd'
 import { ClearOutlined, LoadingOutlined, ReloadOutlined } from '@ant-design/icons'
 import LiveDuration from '../components/LiveDuration'
 import LogDetail, { RequestHeaders } from '../components/LogDetail'
-import RequestSummary from '../components/RequestSummary'
 import { PageHero } from '../components/PageHero'
+import RequestSummary from '../components/RequestSummary'
 import { channelApi, type Channel } from '../api/channel'
 import { keyApi, type APIKey } from '../api/key'
 import { logApi, type CleanupStatus, type LogQuery, type RequestLog } from '../api/log'
 import { WS_EVENTS, useWsEvent, useWsReconnected } from '../api/ws'
-import { agentShort, compactCN, duration, fullTime, hitRateColor, modeShort, percent, protocolShort, timeOf } from '../utils/format'
+import { agentShort, compactCN, duration, fullTime, hitRateColor, modeShort, percent, protocolRoute, protocolRouteTitle, timeOf } from '../utils/format'
 import { Reveal } from '../utils/motion'
 import { useIsMobile } from '../utils/useIsMobile'
 import { useMoneyFormat } from '../utils/useMoneyFormat'
@@ -63,9 +63,12 @@ export function logColumns(money: MoneyFormatter): TableColumnsType<RequestLog> 
   {
     key: 'protocol',
     title: '协议',
-    dataIndex: 'protocol',
-    width: 110,
-    render: (v) => <Tag color="cyan" style={{ background: 'transparent' }}>{protocolShort(v)}</Tag>,
+    width: 170,
+    render: (_, r) => (
+      <Tooltip title={protocolRouteTitle(r)}>
+        <Tag color="cyan" style={{ background: 'transparent' }}>{protocolRoute(r)}</Tag>
+      </Tooltip>
+    ),
   },
   {
     key: 'mode',
@@ -504,7 +507,7 @@ export default function RequestLogs() {
         loading={loading}
         dataSource={items}
         size="small"
-        scroll={{ x: isMobile ? 480 : 1580 }}
+        scroll={{ x: isMobile ? 480 : 1660 }}
         onRow={(r) => ({ onClick: () => showDetail(r), style: { cursor: 'pointer' } })}
         onChange={(pager) => {
           setPage(pager.current ?? 1)
