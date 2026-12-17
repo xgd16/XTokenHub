@@ -124,6 +124,9 @@ func Migrate(db *gorm.DB) error {
 		&model.MemoryNamespace{},
 		&model.MemoryLink{},
 		&model.MemorySettings{},
+		&model.CodexSettings{},
+		&model.CodexModelProfile{},
+		&model.CodexResearchJob{},
 	); err != nil {
 		return fmt.Errorf("AutoMigrate: %w", err)
 	}

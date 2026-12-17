@@ -8,6 +8,7 @@ import {
   KeyOutlined,
   NodeIndexOutlined,
   SettingOutlined,
+  RobotOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons'
 import type { MemoryNamespaceView } from '../api/memory'
@@ -108,6 +109,7 @@ export function buildNav(namespaces: MemoryNamespaceView[] = []): NavGroup[] {
       label: '系统',
       nodes: [
         leaf('/settings', '配置管理', <SettingOutlined />, '09', 'settings 设置 配置 价格 汇率 预算 会话 凭证'),
+        leaf('/codex', 'Codex 模型', <RobotOutlined />, '10', 'codex 模型 研究 anysearch 菜单栏'),
       ],
     },
   ]

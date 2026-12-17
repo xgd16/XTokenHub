@@ -24,6 +24,7 @@ const MemoryNamespace = lazy(() => import('./pages/MemoryNamespace'))
 const Keys = lazy(() => import('./pages/Keys'))
 const RequestLogs = lazy(() => import('./pages/RequestLogs'))
 const Settings = lazy(() => import('./pages/Settings'))
+const Codex = lazy(() => import('./pages/Codex'))
 
 dayjs.locale('zh-cn')
 
@@ -91,6 +92,7 @@ export default function App() {
                 <Route path="/keys" element={<Keys />} />
                 <Route path="/logs" element={<RequestLogs />} />
                 <Route path="/settings" element={<Settings />} />
+                <Route path="/codex" element={<Codex />} />
                 <Route path="*" element={<Navigate to="/" replace />} />
               </Route>
             </Routes>

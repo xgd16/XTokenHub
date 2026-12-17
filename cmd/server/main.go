@@ -97,6 +97,7 @@ func main() {
 	dailyRepo := repository.NewDailyStatsRepository(db)
 	dataRepo := repository.NewDataSettingsRepository(db)
 	mimoRepo := repository.NewMimoSettingsRepository(db)
+	codexRepo := repository.NewCodexRepository(db)
 	prober := provider.NewProber(time.Duration(cfg.Gateway.UpstreamTimeout) * time.Second)
 
 	channelSvc := service.NewChannelService(chRepo, prober, bus)
@@ -190,6 +191,21 @@ func main() {
 	exec.SetThroughput(throughput)
 	thCtx, thCancel := context.WithCancel(context.Background())
 	go throughput.Run(thCtx)
+	codexSvc := service.NewCodexService(
+		codexRepo,
+		keyRepo,
+		chRepo,
+		customRepo,
+		service.NewGatewayCodexCompleter(exec),
+		provider.NewAnySearchClient(20*time.Second),
+		provider.NewOfficialSourceClient(15*time.Second),
+	)
+	if err := codexSvc.EnsureDefaults(context.Background()); err != nil {
+		log.Warn("初始化 Codex 设置失败", logger.Err(err))
+	}
+	if err := codexSvc.ResetInterrupted(context.Background()); err != nil {
+		log.Warn("清理 Codex 中断研究任务失败", logger.Err(err))
+	}
 
 	// 日志保留期清理 + 日级聚合：配置存 data_settings（首次以 yaml retention 播种，
 	// 之后以设置页为准，改完即生效），执行结果持久化回设置行，重启不丢。
@@ -293,6 +309,7 @@ func main() {
 		DataSettings:   admin.NewDataSettingsHandler(dataSvc),
 		MimoSettings:   admin.NewMimoSettingsHandler(mimoSvc),
 		ReasonRewrites: admin.NewReasoningRewriteHandler(reasoningSvc),
+		Codex:          admin.NewCodexHandler(codexSvc),
 		Gateway:        gwhandler.NewHandler(exec, keySvc, cfg.Gateway.RequireKey, cfg.Gateway.MaxBodyBytes),
 		MemoryEnabled:  cfg.Memory.Enabled,
 		MemoryAgent:    memoryAgentHandler,

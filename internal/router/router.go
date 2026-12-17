@@ -33,6 +33,7 @@ type Deps struct {
 	DataSettings   *admin.DataSettingsHandler
 	MimoSettings   *admin.MimoSettingsHandler
 	ReasonRewrites *admin.ReasoningRewriteHandler
+	Codex          *admin.CodexHandler
 	Gateway        *gwhandler.Handler
 	// MemoryEnabled 记忆库开关（关闭则三组路由都不注册）。
 	MemoryEnabled bool
@@ -117,6 +118,21 @@ func Register(engine *gin.Engine, d *Deps) {
 		api.GET("/reasoning-rewrites/:id", d.ReasonRewrites.Get)
 		api.PUT("/reasoning-rewrites/:id", d.ReasonRewrites.Update)
 		api.DELETE("/reasoning-rewrites/:id", d.ReasonRewrites.Delete)
+
+		if d.Codex != nil {
+			api.GET("/codex/settings", d.Codex.Settings)
+			api.PUT("/codex/settings", d.Codex.UpdateDefault)
+			api.PUT("/codex/anysearch", d.Codex.UpdateAnySearch)
+			api.POST("/codex/anysearch/test", d.Codex.TestAnySearch)
+			api.GET("/codex/profiles", d.Codex.Profiles)
+			api.POST("/codex/profiles/research", d.Codex.ResearchModel)
+			api.POST("/codex/profiles/:id/review", d.Codex.Review)
+			api.GET("/codex/research", d.Codex.Jobs)
+			api.POST("/codex/research/public", d.Codex.ResearchPublic)
+			api.GET("/codex/research/:id", d.Codex.Job)
+			api.POST("/codex/research/:id/cancel", d.Codex.CancelJob)
+			api.POST("/codex/enroll", d.Codex.Enroll)
+		}
 
 		// 记忆库管理（控制台专用：命名空间管理、LLM 一键分类、批量操作）
 		if d.MemoryAdmin != nil {
