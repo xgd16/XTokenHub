@@ -11,7 +11,7 @@
 #
 # 可用环境变量覆盖：
 #   XT_BIN=/usr/local/bin/xtokenhub      二进制安装路径
-#   XT_ROOT=/home/user/code/XTokenHub    部署根目录（含 configs/ 与 data/）
+#   XT_ROOT=/home/user/code/XTokenHub    部署根目录（含 configs/ 与 data/）；可为符号链接
 #   XT_ENV=/etc/default/xtokenhub        环境变量文件
 #   XT_UNIT=xtokenhub                    单元名（不含 .service）
 #   XT_PROXY=http://127.0.0.1:7890       出网代理，写入环境变量文件
@@ -39,6 +39,18 @@ die() { printf '!! %s\n' "$*" >&2; exit 1; }
 [ -f "$SRC_BIN" ] || die "二进制不存在: $SRC_BIN"
 [ -f "$SRC_DIR/xtokenhub.service" ] || die "缺少单元文件: $SRC_DIR/xtokenhub.service"
 [ -f "$XT_ROOT/configs/config.yaml" ] || die "配置缺失: $XT_ROOT/configs/config.yaml（配置读取失败会导致进程直接退出）"
+
+# 解析符号链接（例如 /home/user/code -> /home/xgd/code）：
+# ProtectSystem=strict + ProtectHome=read-only 下，systemd 不会把带符号链接的
+# ReadWritePaths 落到真实目录，导致 SQLite 报 "attempt to write a readonly database"。
+XT_ROOT=$(CDPATH= cd -- "$XT_ROOT" 2>/dev/null && pwd -P) || die "无法解析部署根目录真实路径: $XT_ROOT"
+
+# 路径可能包含 sed 的分隔符或替换特殊字符，先转义。
+sed_escape() {
+  printf '%s' "$1" | sed 's/[&|]/\\&/g'
+}
+XT_ROOT_SED=$(sed_escape "$XT_ROOT")
+XT_BIN_SED=$(sed_escape "$XT_BIN")
 
 # ---------- 1. 停掉现有实例 ----------
 say "停止现有实例（systemd 单元与遗留 nohup 进程）"
@@ -82,10 +94,12 @@ say "数据目录: $XT_ROOT/data"
 
 # ---------- 4. 安装 systemd 单元 ----------
 say "安装单元 -> $UNIT_PATH"
-sed -e "s|/home/user/code/XTokenHub|${XT_ROOT}|g" \
-    -e "s|/usr/local/bin/xtokenhub|${XT_BIN}|g" \
-    "$SRC_DIR/xtokenhub.service" > "$UNIT_PATH"
-chmod 0644 "$UNIT_PATH"
+tmp_unit="${UNIT_PATH}.new.$$"
+sed -e "s|/home/user/code/XTokenHub|${XT_ROOT_SED}|g" \
+    -e "s|/usr/local/bin/xtokenhub|${XT_BIN_SED}|g" \
+    "$SRC_DIR/xtokenhub.service" > "$tmp_unit"
+chmod 0644 "$tmp_unit"
+mv "$tmp_unit" "$UNIT_PATH"
 
 # ---------- 5. 环境变量文件（代理 / XT_HUB_ 覆盖） ----------
 # Alpine / postmarketOS 默认没有 /etc/default，先建父目录。

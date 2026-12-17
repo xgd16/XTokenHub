@@ -28,6 +28,7 @@ SyslogIdentifier=xtokenhub
 
 # ---------- 安全加固 ----------
 # 应用只写 data/（SQLite 及其 WAL/SHM），配置只读，其余路径禁止写入。
+# 注意：ReadWritePaths 必须使用真实路径；deploy/install.sh 会自动解析 XT_ROOT 的符号链接。
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
